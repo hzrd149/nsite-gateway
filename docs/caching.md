@@ -143,8 +143,10 @@ original freshness lifetime until expiry or reload.
 
 This is independent of `CACHE_TIME` (server-side caching) and
 `RLEAY_SYNC_INTERVAL` (manifest discovery). ETags reflect the manifest currently
-known to the gateway. Directory pages use `DIRECTORY_REFRESH` for HTTP
-freshness.
+known to the gateway. A cached site manifest is re-checked on its publisher's
+relays in the background once its last check is older than `MANIFEST_STALE_TIME`
+(default 300 seconds), or early when a request names a path the manifest does
+not list. Directory pages use `DIRECTORY_REFRESH` for HTTP freshness.
 
 ## Loading page
 

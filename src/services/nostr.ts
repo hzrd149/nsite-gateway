@@ -19,6 +19,7 @@ import { filter, type Subscription, takeUntil, timer } from "rxjs";
 import {
   CACHE_RELAYS,
   LOOKUP_RELAYS,
+  MANIFEST_STALE_TIME,
   NOSTR_RELAYS,
   OUTBOXES_STALE_TIME,
   PROFILES_STALE_TIME,
@@ -44,6 +45,7 @@ import type {
   ResolvedSiteAddress,
   SnapshotSiteAddress,
 } from "../helpers/resolved-site.ts";
+import { ManifestChecks } from "../helpers/manifest-checks.ts";
 import { onShutdown } from "../helpers/shutdown.ts";
 import {
   getManifestIdentifier,
@@ -362,16 +364,18 @@ export function getCachedManifest(
   );
 }
 
-/** Loads a replaceable site manifest event from the store */
-export async function getReplaceableManifest(
+/** When each replaceable manifest address was last fetched from relays */
+const manifestChecks = new ManifestChecks<NostrEvent | undefined>({
+  staleTime: MANIFEST_STALE_TIME * 1000,
+  // A path missing from the cached manifest can force an early check, at most this often
+  minInterval: 30_000,
+});
+
+/** Fetches a replaceable manifest from the publisher's outboxes, relay hints and NOSTR_RELAYS */
+async function fetchReplaceableManifest(
   address: ReplaceableSiteAddress,
-  timeout = 5_000,
-) {
-  const manifest = getCachedManifest(address);
-  if (manifest) return manifest;
-
-  log(`Loading manifest ${getReplaceableAddressFromPointer(address)}`);
-
+  timeout: number,
+): Promise<NostrEvent | undefined> {
   const outboxes = await getUserOutboxes(address.pubkey, timeout);
   const relays = relaySet(outboxes, address.relays);
 
@@ -380,6 +384,7 @@ export async function getReplaceableManifest(
       relays.join(", ")
     }`,
   );
+  // The loader adds newer events to the store and skips ones already there
   return await lastValueFrom(
     eventLoader(
       // Load the address pointer from the outboxes and default relays
@@ -390,6 +395,47 @@ export async function getReplaceableManifest(
     ),
     { defaultValue: undefined },
   );
+}
+
+export type ReplaceableManifestOptions = {
+  /** Check relays now (rate limited) even if the last check is still fresh */
+  revalidate?: boolean;
+};
+
+/**
+ * Loads a replaceable site manifest event. A cached manifest is returned at
+ * once; if its last relay check is older than MANIFEST_STALE_TIME, a check
+ * runs in the background and any newer event replaces it in the store.
+ */
+export async function getReplaceableManifest(
+  address: ReplaceableSiteAddress,
+  timeout = 5_000,
+  options: ReplaceableManifestOptions = {},
+) {
+  const key = getReplaceableAddressFromPointer(address);
+  const check = () => fetchReplaceableManifest(address, timeout);
+
+  const cached = getCachedManifest(address);
+  if (cached) {
+    if (manifestChecks.shouldCheck(key, options.revalidate)) {
+      log(`Revalidating manifest ${key}`);
+      manifestChecks.run(key, check).catch((error) =>
+        log(`Failed to revalidate manifest ${key}`, error)
+      );
+    }
+    return cached;
+  }
+
+  log(`Loading manifest ${key}`);
+  await manifestChecks.run(key, check);
+  // Return the newest copy in the store, which a sync may have added meanwhile
+  return getCachedManifest(address);
+}
+
+/** Starts a rate-limited relay check of a cached manifest, without waiting for it */
+export function revalidateManifest(address: ResolvedSiteAddress): void {
+  if (address.type !== "replaceable") return;
+  void getReplaceableManifest(address, 5_000, { revalidate: true });
 }
 
 /** Loads a snapshot manifest event by id */

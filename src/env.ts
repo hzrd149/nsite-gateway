@@ -149,6 +149,11 @@ export const SERVERS_STALE_TIME = Deno.env.get("SERVERS_STALE_TIME")
   ? parseInt(Deno.env.get("SERVERS_STALE_TIME")!, 10)
   : 60 * 60; // 1 hour
 
+/** How long until a cached site manifest should be re-checked on its publisher's relays (in seconds) */
+export const MANIFEST_STALE_TIME = Deno.env.get("MANIFEST_STALE_TIME")
+  ? parseInt(Deno.env.get("MANIFEST_STALE_TIME")!, 10)
+  : 5 * 60; // 5 minutes
+
 export const PROFILES_STALE_TIME = Deno.env.get("PROFILES_STALE_TIME")
   ? parseInt(Deno.env.get("PROFILES_STALE_TIME")!, 10)
   : 60 * 60; // 1 hour

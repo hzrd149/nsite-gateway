@@ -55,6 +55,7 @@ homepage customization.
 | `CACHE_RELAYS`                | Auto-detect `ws://localhost:4869`          | Comma-separated relays for event persistence                                               |
 | `OUTBOXES_STALE_TIME`         | `3600`                                     | Publisher outbox refresh interval, seconds                                                 |
 | `SERVERS_STALE_TIME`          | `3600`                                     | Publisher Blossom server-list refresh interval, seconds                                    |
+| `MANIFEST_STALE_TIME`         | `300`                                      | Cached site manifest re-check interval on publisher relays, seconds                        |
 | `PROFILES_STALE_TIME`         | `3600`                                     | Profile refresh interval, seconds                                                          |
 
 `RLEAY_SYNC_INTERVAL` is intentionally documented with its current spelling: use

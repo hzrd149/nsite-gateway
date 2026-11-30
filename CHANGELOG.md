@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Patch Changes
+
+- Re-check cached site manifests on the publisher's relays once they are older
+  than `MANIFEST_STALE_TIME` (default 300 seconds), so sites no longer stay on
+  an old version when relay sync misses an update. The cached manifest is served
+  while the check runs in the background. A request for a path missing from the
+  cached manifest triggers an early check, at most every 30 seconds per site.
+
 ## 3.8.0
 
 ### Minor Changes

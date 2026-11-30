@@ -31,7 +31,11 @@ import { SiteNotFound } from "../pages/site-not-found.tsx";
 import { isBotUserAgent } from "../helpers/bots.ts";
 import { recordSiteEvent } from "../services/analytics.ts";
 import { streamBlob, verifiedBlobCache } from "../services/blossom.ts";
-import { getManifest, getUserBlossomServers } from "../services/nostr.ts";
+import {
+  getManifest,
+  getUserBlossomServers,
+  revalidateManifest,
+} from "../services/nostr.ts";
 import { recordServe } from "../services/site-telemetry.ts";
 import {
   getSiteBlobServers,
@@ -217,6 +221,9 @@ export async function handleSiteRequest(
   if (!manifest) return siteNotFound(c, url.hostname);
 
   const match = resolveManifestPath(manifest, url.pathname);
+  // A path missing from the cached manifest may be in a newer version, so
+  // check the publisher's relays early (rate limited per site)
+  if (!match || match.is404) revalidateManifest(site);
   if (!match) {
     recordServe(site, url.pathname, { status: 404, result: "path-not-found" });
     recordSiteEvent(manifest.pubkey, identifier, "not_found");
