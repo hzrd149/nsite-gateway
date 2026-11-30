@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.8.1
+
 ### Patch Changes
 
 - Re-check cached site manifests on the publisher's relays once they are older
