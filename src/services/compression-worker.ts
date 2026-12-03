@@ -1,4 +1,3 @@
-/// <reference lib="deno.worker" />
 /**
  * Compresses verified blobs off the main thread: node:zlib Brotli and gzip run
  * synchronously and would otherwise stall every request for seconds.
@@ -69,7 +68,13 @@ function compress(task: CompressionTask): CompressionResult {
   return { id: task.id, size: encoded.byteLength, written: true };
 }
 
-self.onmessage = (event: MessageEvent<CompressionTask>) => {
+/** The worker global, typed locally: JSR bans `/// <reference lib>` directives. */
+const scope = globalThis as unknown as {
+  onmessage: ((event: MessageEvent<CompressionTask>) => void) | null;
+  postMessage(message: CompressionResult): void;
+};
+
+scope.onmessage = (event) => {
   const task = event.data;
   let result: CompressionResult;
   try {
@@ -80,5 +85,5 @@ self.onmessage = (event: MessageEvent<CompressionTask>) => {
       error: error instanceof Error ? error.message : String(error),
     };
   }
-  self.postMessage(result);
+  scope.postMessage(result);
 };
