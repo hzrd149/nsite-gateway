@@ -5,8 +5,18 @@ import {
   isBlobHash,
   parseBlossomURL,
 } from "../helpers/blossom.ts";
+import {
+  acceptedCodings,
+  CODING_SUFFIX,
+  type ContentCoding,
+  MIN_COMPRESSIBLE_SIZE,
+} from "../helpers/content-coding.ts";
 import { hasMatchingIfNoneMatch } from "../helpers/http-cache.ts";
 import { type BlobObservation, logValue } from "../helpers/request-log.ts";
+import type {
+  CompressionResult,
+  CompressionTask,
+} from "./compression-worker.ts";
 
 export class CacheAdmissionError extends Error {}
 export class BlobIntegrityError extends Error {}
@@ -47,11 +57,21 @@ export interface VerifiedCacheOptions {
   readers: number;
   fillTimeout: number;
   stallTimeout: number;
+  /** Largest blob to store compressed copies of; 0 or absent disables. */
+  compressMaxSize?: number;
 }
+
+/** Queued background compressions; further requests skip until it drains. */
+const COMPRESSION_QUEUE = 256;
+
+/** A compressed copy is kept only when it is smaller than this share. */
+const COMPRESSION_KEEP_RATIO = 0.9;
 
 interface Entry {
   size: number;
   pins: number;
+  /** Stored copy size per coding; 0 records an attempt not worth keeping. */
+  encoded?: Map<ContentCoding, number>;
 }
 interface Job {
   queueTimer?: ReturnType<typeof setTimeout>;
@@ -77,6 +97,8 @@ export interface BlobRequest {
   method?: string;
   headers?: HeadersInit;
   signal?: AbortSignal;
+  /** The route's media type compresses well, so negotiate a content coding. */
+  encodable?: boolean;
   sources: (signal: AbortSignal) => Promise<string[]>;
   good?: (source: string, signal: AbortSignal) => Promise<void>;
   bad?: (source: string, signal: AbortSignal) => Promise<void>;
@@ -104,6 +126,9 @@ export class VerifiedBlobCache {
     waiters: 0,
     readers: 0,
     readerWaiters: 0,
+    compressions: 0,
+    compressionFailures: 0,
+    encoded: 0,
   };
   private entries = new Map<string, Entry>();
   private jobs = new Map<string, Job>();
@@ -118,12 +143,24 @@ export class VerifiedBlobCache {
   private broken = false;
   private directory: string;
   private readClosers = new Set<() => void>();
+  private compressionQueue: Array<
+    { hash: string; entry: Entry; coding: ContentCoding }
+  > = [];
+  private compressionKeys = new Set<string>();
+  private compressing?: Promise<void>;
+  private worker?: Worker;
+  private workerTasks = new Map<
+    number,
+    { resolve: (result: CompressionResult) => void; reject: (e: Error) => void }
+  >();
+  private nextTaskId = 0;
 
   constructor(readonly options: VerifiedCacheOptions) {
     for (const [name, value] of Object.entries(options)) {
       if (
         name !== "directory" &&
-        (!Number.isSafeInteger(value) || Number(value) < 1)
+        (!Number.isSafeInteger(value) ||
+          Number(value) < (name === "compressMaxSize" ? 0 : 1))
       ) {
         throw new Error(`Invalid disk cache option: ${name}`);
       }
@@ -159,6 +196,10 @@ export class VerifiedBlobCache {
       if (!this.lock.tryLockSync(true)) {
         throw new Error("Blob cache directory is already in use");
       }
+      // Compressed copies attach after the scan, once their blob is known.
+      const variants: Array<
+        { path: string; hash: string; coding: ContentCoding; size: number }
+      > = [];
       // Streaming scan keeps metadata bounded even after limits are reduced.
       for (const file of Deno.readDirSync(this.directory)) {
         if (file.name === ".lock") continue;
@@ -186,9 +227,29 @@ export class VerifiedBlobCache {
             });
             this.metrics.bytes += info.size;
           }
+        } else if (/^[0-9a-f]{64}\.(br|gz)$/.test(file.name)) {
+          variants.push({
+            path,
+            hash: file.name.slice(0, 64),
+            coding: file.name.endsWith(".br") ? "br" : "gzip",
+            size: info.size,
+          });
         } else {
           throw new Error(`Unexpected blob cache entry: ${file.name}`);
         }
+      }
+      for (const variant of variants) {
+        const entry = this.entries.get(variant.hash);
+        if (
+          !entry || variant.size >= entry.size ||
+          this.metrics.bytes + variant.size > options.quota
+        ) {
+          Deno.removeSync(variant.path);
+          continue;
+        }
+        entry.encoded ??= new Map();
+        entry.encoded.set(variant.coding, variant.size);
+        this.metrics.bytes += variant.size;
       }
     } catch (error) {
       this.lock.close();
@@ -198,6 +259,10 @@ export class VerifiedBlobCache {
 
   private path(hash: string) {
     return `${this.directory}/${hash}.blob`;
+  }
+
+  private variantPath(hash: string, coding: ContentCoding) {
+    return `${this.directory}/${hash}.${CODING_SUFFIX[coding]}`;
   }
 
   private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -227,13 +292,19 @@ export class VerifiedBlobCache {
       // Remove metadata first: no new reader can pin a file being unlinked.
       const [hash, value] = victim;
       this.entries.delete(hash);
+      let encodedBytes = 0;
       try {
+        for (const [coding, size] of value.encoded ?? []) {
+          if (!size) continue;
+          await Deno.remove(this.variantPath(hash, coding));
+          encodedBytes += size;
+        }
         await Deno.remove(this.path(hash));
       } catch (error) {
         this.broken = true;
         throw error;
       }
-      this.metrics.bytes -= value.size;
+      this.metrics.bytes -= value.size + encodedBytes;
       this.metrics.evictions++;
     }
   }
@@ -662,23 +733,57 @@ export class VerifiedBlobCache {
     request.signal?.throwIfAborted();
     this.entries.delete(hash);
     this.entries.set(hash, entry); // bounded LRU
-    const headers = new Headers({
-      "ETag": `"${hash}"`,
-      "Accept-Ranges": "bytes",
-      "Content-Type": "application/octet-stream",
-    });
     const incoming = new Headers(request.headers);
-    if (hasMatchingIfNoneMatch(incoming, `"${hash}"`)) {
+    const headers = new Headers({ "Content-Type": "application/octet-stream" });
+    const identityTag = `"${hash}"`;
+    const codingTag = (coding: ContentCoding) =>
+      `"${hash}-${CODING_SUFFIX[coding]}"`;
+
+    // Compressed copies are separate representations of the verified blob,
+    // each with its own strong ETag. Ranges always use the identity bytes.
+    let coding: ContentCoding | undefined;
+    if (request.encodable) {
+      headers.set("Vary", "Accept-Encoding");
+      if (!incoming.has("range")) {
+        const accepted = acceptedCodings(incoming.get("accept-encoding"));
+        coding = accepted.find((c) => (entry.encoded?.get(c) ?? 0) > 0);
+        const preferred = accepted[0];
+        if (preferred && !entry.encoded?.has(preferred)) {
+          this.scheduleCompression(hash, entry, preferred);
+        }
+      }
+    }
+    const etag = coding ? codingTag(coding) : identityTag;
+    const size = coding ? entry.encoded!.get(coding)! : entry.size;
+
+    // A client may hold any stored representation; confirm the one it has.
+    const validators = [etag, identityTag];
+    for (const [stored, bytes] of entry.encoded ?? []) {
+      if (bytes) validators.push(codingTag(stored));
+    }
+    const matched = validators.find((tag) =>
+      hasMatchingIfNoneMatch(incoming, tag)
+    );
+    if (matched) {
+      headers.set("ETag", matched);
       return new Response(null, { status: 304, headers });
     }
+    headers.set("ETag", etag);
+    if (coding) {
+      headers.set("Content-Encoding", coding);
+      this.metrics.encoded++;
+    } else {
+      headers.set("Accept-Ranges", "bytes");
+    }
+
     let start = 0;
-    let end = entry.size - 1;
+    let end = size - 1;
     let status = 200;
     const range = incoming.get("range");
     const ifRange = incoming.get("if-range");
     if (
-      request.method !== "HEAD" && range &&
-      (!ifRange || ifRange === `"${hash}"`)
+      !coding && request.method !== "HEAD" && range &&
+      (!ifRange || ifRange === identityTag)
     ) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
       if (match && (match[1] || match[2])) {
@@ -732,7 +837,10 @@ export class VerifiedBlobCache {
       timer = setTimeout(abort, this.options.stallTimeout);
     };
     try {
-      file = await Deno.open(this.path(hash), { read: true });
+      file = await Deno.open(
+        coding ? this.variantPath(hash, coding) : this.path(hash),
+        { read: true },
+      );
       await file.seek(start, Deno.SeekMode.Start);
       if (this.closed) {
         throw new CacheAdmissionError("Disk cache shutting down");
@@ -776,6 +884,152 @@ export class VerifiedBlobCache {
       close();
       throw error;
     }
+  }
+
+  /** Resolves once queued background compressions have finished. */
+  async compressionSettled() {
+    while (this.compressing) await this.compressing;
+  }
+
+  /** Queue a background compression; requests never wait for it. */
+  private scheduleCompression(
+    hash: string,
+    entry: Entry,
+    coding: ContentCoding,
+  ) {
+    const max = this.options.compressMaxSize ?? 0;
+    const key = `${hash}.${coding}`;
+    if (
+      this.closed || this.broken || entry.size < MIN_COMPRESSIBLE_SIZE ||
+      entry.size > max || this.compressionKeys.has(key) ||
+      this.compressionQueue.length >= COMPRESSION_QUEUE
+    ) return;
+    this.compressionKeys.add(key);
+    this.compressionQueue.push({ hash, entry, coding });
+    this.pumpCompression();
+  }
+
+  /** One compression at a time keeps CPU for serving requests. */
+  private pumpCompression() {
+    if (this.compressing || this.closed || this.broken) return;
+    const task = this.compressionQueue.shift();
+    if (!task) return;
+    this.compressing = this.compress(task.hash, task.entry, task.coding)
+      .catch((error) => {
+        if (this.closed) return;
+        this.metrics.compressionFailures++;
+        console.warn(
+          `[nsite:disk-cache] compress ${
+            task.hash.slice(0, 12)
+          } as ${task.coding} failed: ${logValue(error)}`,
+        );
+      })
+      .finally(() => {
+        this.compressionKeys.delete(`${task.hash}.${task.coding}`);
+        this.compressing = undefined;
+        this.pumpCompression();
+      });
+  }
+
+  private async compress(hash: string, entry: Entry, coding: ContentCoding) {
+    // Evicted or already handled since it was queued.
+    if (this.entries.get(hash) !== entry || entry.encoded?.has(coding)) return;
+    entry.pins++; // The source file must outlive the worker's read.
+    const temporary = `${this.directory}/${crypto.randomUUID()}.tmp`;
+    let reserved = false;
+    let created = false;
+    try {
+      // Reserve the worst case (the uncompressed size) before writing.
+      await this.exclusive(async () => {
+        if (this.broken || this.closed) {
+          throw new Error("Disk cache unavailable");
+        }
+        await this.makeRoom(entry.size);
+        this.metrics.reserved += entry.size;
+        reserved = true;
+      });
+      created = true;
+      const result = await this.runWorker({
+        hash,
+        input: this.path(hash),
+        output: temporary,
+        coding,
+        limit: Math.floor(entry.size * COMPRESSION_KEEP_RATIO),
+      });
+      if ("error" in result) throw new Error(result.error);
+      await this.exclusive(async () => {
+        this.metrics.reserved -= entry.size;
+        reserved = false;
+        entry.encoded ??= new Map();
+        if (!result.written) {
+          entry.encoded.set(coding, 0);
+          return;
+        }
+        if (this.closed || this.broken) return;
+        await Deno.rename(temporary, this.variantPath(hash, coding));
+        created = false;
+        entry.encoded.set(coding, result.size);
+        this.metrics.bytes += result.size;
+        this.metrics.compressions++;
+      });
+    } catch (error) {
+      // Do not retry a blob that fails to compress on every request; a full
+      // or pinned cache is temporary, so that case may be retried later.
+      if (!this.closed && !(error instanceof CacheAdmissionError)) {
+        (entry.encoded ??= new Map()).set(coding, 0);
+      }
+      throw error;
+    } finally {
+      entry.pins--;
+      if (reserved) {
+        await this.exclusive(() => {
+          this.metrics.reserved -= entry.size;
+          return Promise.resolve();
+        });
+      }
+      if (created) {
+        try {
+          await Deno.remove(temporary);
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) this.broken = true;
+        }
+      }
+    }
+  }
+
+  private runWorker(
+    task: Omit<CompressionTask, "id">,
+  ): Promise<CompressionResult> {
+    if (!this.worker) {
+      const worker = new Worker(
+        new URL("./compression-worker.ts", import.meta.url).href,
+        { type: "module" },
+      );
+      worker.onmessage = (event: MessageEvent<CompressionResult>) => {
+        const pending = this.workerTasks.get(event.data.id);
+        this.workerTasks.delete(event.data.id);
+        pending?.resolve(event.data);
+      };
+      worker.onerror = (event) => {
+        event.preventDefault();
+        this.stopWorker(
+          new Error(event.message || "Compression worker failed"),
+        );
+      };
+      this.worker = worker;
+    }
+    const id = ++this.nextTaskId;
+    return new Promise((resolve, reject) => {
+      this.workerTasks.set(id, { resolve, reject });
+      this.worker!.postMessage({ ...task, id } satisfies CompressionTask);
+    });
+  }
+
+  private stopWorker(reason: Error) {
+    this.worker?.terminate();
+    this.worker = undefined;
+    for (const pending of this.workerTasks.values()) pending.reject(reason);
+    this.workerTasks.clear();
   }
 
   private async acquireReader(signal?: AbortSignal) {
@@ -838,6 +1092,9 @@ export class VerifiedBlobCache {
       job.controller.abort();
     }
     await Promise.all(jobs.map((job) => job.retired));
+    this.compressionQueue.length = 0;
+    this.stopWorker(new Error("Disk cache shutting down"));
+    await this.compressing;
     await this.mutation;
     for (const close of this.readClosers) close();
     this.lock.close();

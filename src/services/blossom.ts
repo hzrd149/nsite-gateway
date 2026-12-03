@@ -178,6 +178,8 @@ export async function streamBlob(
     blossomProxy?: string;
     signal?: AbortSignal;
     observation?: BlobObservation;
+    /** The path's media type compresses well; negotiate a content coding */
+    encodable?: boolean;
     /** Called with the source URL that filled the cache for this blob */
     onSource?: (server: string) => void;
   },
@@ -191,6 +193,7 @@ export async function streamBlob(
       headers: init.headers,
       signal: init.signal,
       observation: init.observation,
+      encodable: init.encodable,
       sources: async (signal) => {
         const urls = await findBlobURLs(sha256, servers, { ...init, signal });
         signal.throwIfAborted();

@@ -8,7 +8,7 @@ import {
   SITE_CACHE_MAX_AGE,
   SITE_LOADING_PAGE,
 } from "../env.ts";
-import { createStrongEtag } from "../helpers/http-cache.ts";
+import { isCompressibleType } from "../helpers/content-coding.ts";
 import {
   formatNsiteSubdomain,
   formatSnapshotSubdomain,
@@ -254,17 +254,21 @@ export async function handleSiteRequest(
     );
   }
 
-  // Conditional responses are evaluated only after local bytes are verified.
-  const etag = createStrongEtag(match.sha256);
-
   // The author's server list is only needed to fill a blob not yet on disk.
   const userServers = verifiedBlobCache.has(match.sha256)
     ? undefined
     : await getUserBlossomServers(manifest.pubkey, 10_000);
   const servers = getSiteBlobServers(manifest, userServers);
 
-  // Create request headers for the blob request
+  // The manifest path determines MIME type; unknown extensions use the local
+  // cache's application/octet-stream rather than an untrusted source's headers.
+  const pathMime = contentType(extname(match.path));
+
+  // Create request headers for the blob request. Conditional responses are
+  // evaluated only after local bytes are verified.
   const requestHeaders = new Headers();
+  const acceptEncoding = request.headers.get("accept-encoding");
+  if (acceptEncoding) requestHeaders.set("accept-encoding", acceptEncoding);
   if (!match.is404) {
     for (const name of ["range", "if-range", "if-none-match"]) {
       const value = request.headers.get(name);
@@ -281,6 +285,7 @@ export async function handleSiteRequest(
     blossomProxy: BLOSSOM_PROXY,
     signal: request.signal,
     observation: c.get("blobObservation"),
+    encodable: isCompressibleType(pathMime),
     onSource: (server) => source = server,
   });
 
@@ -296,24 +301,30 @@ export async function handleSiteRequest(
 
   // Create response headers
   const headers = new Headers();
-  // The manifest path determines MIME type; unknown extensions use the local
-  // cache's application/octet-stream rather than an untrusted source's headers.
   const upstreamContentType = upstream.headers.get("content-type");
-  const pathMime = contentType(extname(match.path));
   if (pathMime) {
     headers.set("content-type", pathMime);
   } else if (upstreamContentType) {
     headers.set("content-type", upstreamContentType);
   }
 
-  // Length and ranges were computed from the verified local file.
-  for (const name of ["content-length", "accept-ranges", "content-range"]) {
+  // Length, ranges and the selected representation (content coding and its
+  // ETag) were computed from the verified local files.
+  for (
+    const name of [
+      "content-length",
+      "accept-ranges",
+      "content-range",
+      "content-encoding",
+      "etag",
+      "vary",
+    ]
+  ) {
     const value = upstream.headers.get(name);
     if (value) headers.set(name, value);
   }
 
   // Set response headers
-  headers.set("ETag", etag);
   headers.set(
     "Cache-Control",
     `public, max-age=${SITE_CACHE_MAX_AGE}, must-revalidate`,

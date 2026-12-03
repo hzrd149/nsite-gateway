@@ -148,10 +148,12 @@ Preferred sources and proxies never bypass blob verification.
 | `BLOB_CACHE_READERS`          | `128`                    | Simultaneous local response streams                                                                                        |
 | `BLOB_FILL_TIMEOUT_MS`        | `600000`                 | Whole active fill deadline across retries (10 minutes)                                                                     |
 | `BLOB_STALL_TIMEOUT_MS`       | `30000`                  | Upstream inactivity and local response-consumption idle timeout                                                            |
+| `BLOB_COMPRESS_MAX_BYTES`     | `16777216`               | Largest blob to store Brotli/gzip copies of (16 MiB); `0` disables compression ([details](caching.md#compression))         |
 
-Disk-cache counts, byte budget and timeouts must be positive integers.
-`MAX_FILE_SIZE` must fit within `BLOB_CACHE_BYTES`; full configured concurrency
-needs at least `MAX_FILE_SIZE * BLOB_CACHE_FILLS`.
+Disk-cache counts, byte budget and timeouts must be positive integers;
+`BLOB_COMPRESS_MAX_BYTES` may be `0`. `MAX_FILE_SIZE` must fit within
+`BLOB_CACHE_BYTES`; full configured concurrency needs at least
+`MAX_FILE_SIZE * BLOB_CACHE_FILLS`.
 
 ## Stats
 

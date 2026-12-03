@@ -21,6 +21,30 @@ use GET with `Accept-Encoding: identity`; explicitly encoded upstream responses
 are rejected. Response lengths come from the verified file, not upstream
 headers. Unknown-extension files use `application/octet-stream`.
 
+### Compression
+
+As NIP-5A allows, files whose path extension maps to a compressible media type
+(text, JavaScript, CSS, JSON, XML, SVG, Wasm and similar) are served with HTTP
+content coding once the verified blob is on disk. The first request that accepts
+`br` or `gzip` is served uncompressed and queues a background compression on a
+worker thread (Brotli quality 11, or 9 above 4 MiB; gzip level 9), one blob at a
+time. Each compressed copy is decoded and checked against the blob's SHA-256
+before it is stored as `<hash>.br` or `<hash>.gz`, so the gateway still serves
+only bytes that match the signed manifest. Copies smaller than 256 bytes, larger
+than `BLOB_COMPRESS_MAX_BYTES`, or under 10% smaller than the original are not
+kept.
+
+Compressed copies count against `BLOB_CACHE_BYTES`, are evicted together with
+their blob and survive restarts. Responses for compressible types always carry
+`Vary: Accept-Encoding`. Each representation has its own strong ETag
+(`"<sha256>"`, `"<sha256>-br"`, `"<sha256>-gz"`), and `If-None-Match` accepts
+any of them. Range requests are always served from the uncompressed blob.
+`Content-Type` still comes from the path extension.
+
+Downgrading to a gateway version without compression requires deleting the `.br`
+and `.gz` files from `BLOB_CACHE_DIR`, since older versions refuse to start with
+unexpected cache entries.
+
 ### Admission and capacity
 
 Fill dispatch is round-robin across publishers with queued work, FIFO within
