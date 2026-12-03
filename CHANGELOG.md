@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 3.9.0
+
+### Minor Changes
+
 - Serve compressible files (HTML, JavaScript, CSS, JSON, SVG, Wasm and other
   text types) with Brotli or gzip content coding, as NIP-5A now allows. Copies
   are made once per blob on a background worker thread, checked against the
@@ -10,6 +14,8 @@
   per coding; range requests stay uncompressed. `BLOB_COMPRESS_MAX_BYTES`
   (default 16 MiB, `0` disables) limits which blobs are compressed. Downgrading
   requires deleting the `.br` and `.gz` files from the blob cache directory.
+
+### Patch Changes
 
 - Rename the misspelled `RLEAY_SYNC_INTERVAL` setting to `RELAY_SYNC_INTERVAL`.
   The old name still works when the new one is unset, and logs a deprecation
