@@ -166,7 +166,7 @@ Restart after changing the setting; existing cached responses retain their
 original freshness lifetime until expiry or reload.
 
 This is independent of `CACHE_TIME` (server-side caching) and
-`RLEAY_SYNC_INTERVAL` (manifest discovery). ETags reflect the manifest currently
+`RELAY_SYNC_INTERVAL` (manifest discovery). ETags reflect the manifest currently
 known to the gateway. A cached site manifest is re-checked on its publisher's
 relays in the background once its last check is older than `MANIFEST_STALE_TIME`
 (default 300 seconds), or early when a request names a path the manifest does

@@ -1,5 +1,8 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert";
-import { parseRelaySyncConfig } from "../relay-sync-config.ts";
+import {
+  parseRelaySyncConfig,
+  parseRelaySyncInterval,
+} from "../relay-sync-config.ts";
 
 Deno.test("relay sync defaults bound total and progress time but retain all history", () => {
   assertEquals(parseRelaySyncConfig({}), {
@@ -62,5 +65,53 @@ Deno.test("relay sync rejects malformed, negative and overflowing configuration"
   assertEquals(
     parseRelaySyncConfig({ RELAY_SYNC_LOOKBACK: "0" }).lookbackSeconds,
     0,
+  );
+});
+
+Deno.test("relay sync interval reads RELAY_SYNC_INTERVAL and keeps the 600s default", () => {
+  assertEquals(parseRelaySyncInterval({}), {
+    interval: 600,
+    warning: undefined,
+  });
+  assertEquals(parseRelaySyncInterval({ RELAY_SYNC_INTERVAL: "120" }), {
+    interval: 120,
+    warning: undefined,
+  });
+  assertEquals(parseRelaySyncInterval({ RELAY_SYNC_INTERVAL: " live " }), {
+    interval: "live",
+    warning: undefined,
+  });
+  // Invalid values fall back to the default, as before the rename.
+  assertEquals(
+    parseRelaySyncInterval({ RELAY_SYNC_INTERVAL: "0" }).interval,
+    600,
+  );
+  assertEquals(
+    parseRelaySyncInterval({ RELAY_SYNC_INTERVAL: "abc" }).interval,
+    600,
+  );
+});
+
+Deno.test("relay sync interval still accepts the deprecated RLEAY_SYNC_INTERVAL", () => {
+  const legacy = parseRelaySyncInterval({ RLEAY_SYNC_INTERVAL: "live" });
+  assertEquals(legacy.interval, "live");
+  assertEquals(
+    legacy.warning?.includes("rename it to RELAY_SYNC_INTERVAL"),
+    true,
+  );
+  const both = parseRelaySyncInterval({
+    RELAY_SYNC_INTERVAL: "300",
+    RLEAY_SYNC_INTERVAL: "live",
+  });
+  assertEquals(both.interval, 300);
+  assertEquals(both.warning?.includes("using RELAY_SYNC_INTERVAL"), true);
+  // An empty new name does not hide a configured legacy one.
+  assertEquals(
+    parseRelaySyncInterval({
+      RELAY_SYNC_INTERVAL: "",
+      RLEAY_SYNC_INTERVAL: "90",
+    })
+      .interval,
+    90,
   );
 });
