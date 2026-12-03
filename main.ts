@@ -10,7 +10,7 @@ import {
   NSITE_HOST,
   NSITE_PORT,
   RELAY_SYNC_CONFIG,
-  RLEAY_SYNC_INTERVAL,
+  RELAY_SYNC_INTERVAL,
 } from "./src/env.ts";
 import app from "./src/server.ts";
 import { onShutdown } from "./src/helpers/shutdown.ts";
@@ -133,7 +133,7 @@ if (NOSTR_RELAYS && NOSTR_RELAYS.length > 0) {
     return Promise.resolve();
   });
 
-  if (RLEAY_SYNC_INTERVAL === "live") {
+  if (RELAY_SYNC_INTERVAL === "live") {
     console.log("Live relay sync enabled");
     const liveSync = subscribeNsiteEvents(NOSTR_RELAYS, hydrationUntil);
 
@@ -144,7 +144,7 @@ if (NOSTR_RELAYS && NOSTR_RELAYS.length > 0) {
   } else {
     const syncTimer = setInterval(
       () => void runSync(),
-      RLEAY_SYNC_INTERVAL * 1000,
+      RELAY_SYNC_INTERVAL * 1000,
     );
 
     onShutdown(() => {

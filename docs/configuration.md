@@ -48,7 +48,7 @@ homepage customization.
 | ----------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | `LOOKUP_RELAYS`               | `wss://user.kindpag.es,wss://purplepag.es` | Comma-separated relays for NIP-65 relay lists (`10002`) and Blossom server lists (`10063`) |
 | `NOSTR_RELAYS`                | None                                       | Supplemental relays for every event query and bulk site hydration                          |
-| `RLEAY_SYNC_INTERVAL`         | `600`                                      | Reconciliation interval in seconds, or `live`                                              |
+| `RELAY_SYNC_INTERVAL`         | `600`                                      | Reconciliation interval in seconds, or `live`                                              |
 | `RELAY_SYNC_TIMEOUT`          | `120`                                      | Total hydration deadline in seconds, including capability checks and both event phases     |
 | `RELAY_SYNC_PROGRESS_TIMEOUT` | `15`                                       | Per-relay stall timeout in seconds                                                         |
 | `RELAY_SYNC_LOOKBACK`         | `0`                                        | Historical window in seconds; `0` loads all history                                        |
@@ -58,8 +58,8 @@ homepage customization.
 | `MANIFEST_STALE_TIME`         | `300`                                      | Cached site manifest re-check interval on publisher relays, seconds                        |
 | `PROFILES_STALE_TIME`         | `3600`                                     | Profile refresh interval, seconds                                                          |
 
-`RLEAY_SYNC_INTERVAL` is intentionally documented with its current spelling: use
-this exact environment variable name.
+The misspelled `RLEAY_SYNC_INTERVAL` from earlier releases is still read when
+`RELAY_SYNC_INTERVAL` is unset, and logs a deprecation warning at startup.
 
 ### Relay hydration
 
@@ -70,7 +70,7 @@ fallback. Reconciliation includes older backfilled and same-second events rather
 than advancing a shared timestamp cursor.
 
 Periodic sync re-reads history on relays without NIP-77. Use
-`RLEAY_SYNC_INTERVAL=live` for a persistent subscription instead. Live delivery
+`RELAY_SYNC_INTERVAL=live` for a persistent subscription instead. Live delivery
 starts at the inclusive hydration boundary while historical loading runs,
 avoiding a second unrestricted historical request. Hydration runs cannot overlap
 and are cancelled on shutdown.

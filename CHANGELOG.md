@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rename the misspelled `RLEAY_SYNC_INTERVAL` setting to `RELAY_SYNC_INTERVAL`.
+  The old name still works when the new one is unset, and logs a deprecation
+  warning at startup.
+
 ## 3.8.1
 
 ### Patch Changes

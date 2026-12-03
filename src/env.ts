@@ -4,7 +4,10 @@ import {
   normalizeToSecretKey,
   relaySet,
 } from "applesauce-core/helpers";
-import { parseRelaySyncConfig } from "./helpers/relay-sync-config.ts";
+import {
+  parseRelaySyncConfig,
+  parseRelaySyncInterval,
+} from "./helpers/relay-sync-config.ts";
 
 function getList(name: string, fallback: string[] = []): string[] {
   const value = Deno.env.get(name);
@@ -41,16 +44,12 @@ export const RELAY_SYNC_CONFIG = parseRelaySyncConfig({
   RELAY_SYNC_LOOKBACK: Deno.env.get("RELAY_SYNC_LOOKBACK"),
 });
 
-const relaySyncInterval = Deno.env.get("RLEAY_SYNC_INTERVAL")?.trim();
-const parsedRelaySyncInterval = relaySyncInterval
-  ? parseInt(relaySyncInterval, 10)
-  : undefined;
-export const RLEAY_SYNC_INTERVAL: number | "live" = relaySyncInterval === "live"
-  ? "live"
-  : parsedRelaySyncInterval && parsedRelaySyncInterval > 0 &&
-      Number.isFinite(parsedRelaySyncInterval)
-  ? parsedRelaySyncInterval
-  : 10 * 60;
+const relaySyncInterval = parseRelaySyncInterval({
+  RELAY_SYNC_INTERVAL: Deno.env.get("RELAY_SYNC_INTERVAL"),
+  RLEAY_SYNC_INTERVAL: Deno.env.get("RLEAY_SYNC_INTERVAL"),
+});
+if (relaySyncInterval.warning) console.warn(relaySyncInterval.warning);
+export const RELAY_SYNC_INTERVAL = relaySyncInterval.interval;
 
 const LOCAL_CACHE_RELAY = "ws://localhost:4869";
 const LOCAL_BLOSSOM_PROXY = "http://localhost:24242";
