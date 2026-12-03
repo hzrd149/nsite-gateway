@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Serve compressible files (HTML, JavaScript, CSS, JSON, SVG, Wasm and other
+  text types) with Brotli or gzip content coding, as NIP-5A now allows. Copies
+  are made once per blob on a background worker thread, checked against the
+  blob's SHA-256, stored next to it in `BLOB_CACHE_DIR` and counted against
+  `BLOB_CACHE_BYTES`. Responses add `Vary: Accept-Encoding` and a separate ETag
+  per coding; range requests stay uncompressed. `BLOB_COMPRESS_MAX_BYTES`
+  (default 16 MiB, `0` disables) limits which blobs are compressed. Downgrading
+  requires deleting the `.br` and `.gz` files from the blob cache directory.
+
 ## 3.8.1
 
 ### Patch Changes

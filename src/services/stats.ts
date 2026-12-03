@@ -27,6 +27,8 @@ const BLOB_COUNTERS = [
   "corrupt",
   "evictions",
   "rejected",
+  "compressions",
+  "encoded",
 ] as const;
 
 let pending = new Map<string, number>();

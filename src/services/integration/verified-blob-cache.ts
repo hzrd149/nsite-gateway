@@ -1071,3 +1071,185 @@ Deno.test("verified cache: whole-fill deadline also bounds post-promotion persis
       await response.catch(() => {});
     }
   }, { fillTimeout: 100, stallTimeout: 2000 }));
+
+async function decode(response: Response, format: CompressionFormat) {
+  return await new Response(
+    response.body!.pipeThrough(new DecompressionStream(format)),
+  ).text();
+}
+
+const compressible = Array.from(
+  { length: 120 },
+  (_, i) => `export const value${i % 10} = "${i % 7}";\n`,
+).join("");
+
+Deno.test("verified cache: compressed copies are negotiated, verified and persisted", () =>
+  fixture(async (cache, directory, options) => {
+    const body = compressible;
+    const id = hash(body);
+    let fetches = 0;
+    globalThis.fetch = () => {
+      fetches++;
+      return Promise.resolve(new Response(body));
+    };
+    const encodable = { ...request, encodable: true };
+    const br = { ...encodable, headers: { "accept-encoding": "gzip, br" } };
+
+    // The first request is served uncompressed and queues Brotli.
+    const first = await cache.response(id, br);
+    assertEquals(first?.headers.get("content-encoding"), null);
+    assertEquals(first?.headers.get("vary"), "Accept-Encoding");
+    assertEquals(first?.headers.get("etag"), `"${id}"`);
+    assertEquals(await first?.text(), body);
+    await cache.compressionSettled();
+    assertEquals(cache.metrics.compressions, 1);
+
+    const encoded = await cache.response(id, br);
+    assertEquals(encoded?.status, 200);
+    assertEquals(encoded?.headers.get("content-encoding"), "br");
+    assertEquals(encoded?.headers.get("etag"), `"${id}-br"`);
+    assertEquals(encoded?.headers.get("vary"), "Accept-Encoding");
+    assertEquals(encoded?.headers.get("accept-ranges"), null);
+    const brSize = Number(encoded?.headers.get("content-length"));
+    assertEquals(brSize < body.length * 0.9, true);
+    assertEquals(await decode(encoded!, "brotli"), body);
+    assertEquals(Deno.statSync(`${directory}/${id}.br`).size, brSize);
+    assertEquals(cache.metrics.bytes, body.length + brSize);
+    assertEquals(cache.metrics.reserved, 0);
+
+    // HEAD and 304 describe the selected representation.
+    const head = await cache.response(id, { ...br, method: "HEAD" });
+    assertEquals(head?.headers.get("content-encoding"), "br");
+    assertEquals(head?.headers.get("content-length"), String(brSize));
+    const notModified = await cache.response(id, {
+      ...encodable,
+      headers: { "accept-encoding": "br", "if-none-match": `"${id}-br"` },
+    });
+    assertEquals(notModified?.status, 304);
+    assertEquals(notModified?.headers.get("etag"), `"${id}-br"`);
+    assertEquals(notModified?.headers.get("vary"), "Accept-Encoding");
+
+    // Ranges and clients without a shared coding get identity bytes.
+    const range = await cache.response(id, {
+      ...encodable,
+      headers: { "accept-encoding": "br", range: "bytes=0-5" },
+    });
+    assertEquals(range?.status, 206);
+    assertEquals(range?.headers.get("content-encoding"), null);
+    assertEquals(await range?.text(), body.slice(0, 6));
+    const plain = await cache.response(id, encodable);
+    assertEquals(plain?.headers.get("content-encoding"), null);
+    assertEquals(plain?.headers.get("vary"), "Accept-Encoding");
+    assertEquals(await plain?.text(), body);
+
+    // gzip is produced only once a client asks for it.
+    const gzip = { ...encodable, headers: { "accept-encoding": "gzip" } };
+    const beforeGzip = await cache.response(id, gzip);
+    assertEquals(beforeGzip?.headers.get("content-encoding"), null);
+    await beforeGzip?.body?.cancel();
+    await cache.compressionSettled();
+    const gzipped = await cache.response(id, gzip);
+    assertEquals(gzipped?.headers.get("content-encoding"), "gzip");
+    assertEquals(gzipped?.headers.get("etag"), `"${id}-gz"`);
+    assertEquals(await decode(gzipped!, "gzip"), body);
+
+    // Non-compressible routes never vary or compress.
+    const raw = await cache.response(id, { ...request, headers: br.headers });
+    assertEquals(raw?.headers.get("vary"), null);
+    assertEquals(raw?.headers.get("content-encoding"), null);
+    assertEquals(await raw?.text(), body);
+
+    // Incompressible data is tried once and never stored.
+    const noise = crypto.getRandomValues(new Uint8Array(600));
+    const noiseId = createHash("sha256").update(noise).digest("hex");
+    globalThis.fetch = () => Promise.resolve(new Response(noise));
+    await (await cache.response(noiseId, br))?.text();
+    await cache.compressionSettled();
+    const again = await cache.response(noiseId, br);
+    assertEquals(again?.headers.get("content-encoding"), null);
+    await again?.body?.cancel();
+    assertEquals(cache.metrics.compressions, 2);
+    assertEquals(cache.metrics.compressionFailures, 0);
+    assertEquals(cache.metrics.reserved, 0);
+    assertEquals(
+      [...Deno.readDirSync(directory)].some((e) =>
+        e.name.startsWith(noiseId + ".") && !e.name.endsWith(".blob")
+      ),
+      false,
+    );
+
+    // Compressed copies survive restart without being recompressed.
+    await cache.close();
+    const restarted = new VerifiedBlobCache(options);
+    try {
+      globalThis.fetch = () => {
+        throw new Error("Must use persisted verified bytes");
+      };
+      const reloaded = await restarted.response(id, br);
+      assertEquals(reloaded?.headers.get("content-encoding"), "br");
+      assertEquals(await decode(reloaded!, "brotli"), body);
+      assertEquals(restarted.metrics.compressions, 0);
+      assertEquals(
+        restarted.metrics.bytes,
+        body.length + brSize +
+          Deno.statSync(`${directory}/${id}.gz`).size + noise.byteLength,
+      );
+    } finally {
+      await restarted.close();
+    }
+    assertEquals(fetches, 1);
+  }, { quota: 16 * 1024, maxFileSize: 4096, compressMaxSize: 4096 }));
+
+Deno.test("verified cache: eviction removes compressed copies with their blob", () =>
+  fixture(async (cache, directory) => {
+    const bodies = ["a", "b", "c", "d"].map((p) => p + compressible);
+    globalThis.fetch = (input) =>
+      Promise.resolve(
+        new Response(bodies[Number(new URL(String(input)).pathname.slice(1))]),
+      );
+    for (const [index, body] of bodies.entries()) {
+      await (await cache.response(hash(body), {
+        ...request,
+        encodable: true,
+        headers: { "accept-encoding": "br" },
+        sources: () => Promise.resolve([`https://fixture.example/${index}`]),
+      }))?.text();
+      await cache.compressionSettled();
+    }
+    assertEquals(cache.metrics.evictions > 0, true);
+    assertEquals(cache.metrics.compressions, 4);
+    const names = [...Deno.readDirSync(directory)]
+      .map((e) => e.name)
+      .filter((name) => name !== ".lock");
+    // Every stored copy has its blob, and accounting matches the files.
+    for (const name of names.filter((n) => n.endsWith(".br"))) {
+      assertEquals(names.includes(name.replace(/\.br$/, ".blob")), true);
+    }
+    assertEquals(names.includes(`${hash(bodies[3])}.br`), true);
+    assertEquals(names.includes(`${hash(bodies[0])}.br`), false);
+    let stored = 0;
+    for (const name of names) {
+      stored += Deno.statSync(`${directory}/${name}`).size;
+    }
+    assertEquals(cache.metrics.bytes, stored);
+  }, { quota: 12 * 1024, maxFileSize: 4096, compressMaxSize: 4096 }));
+
+Deno.test("verified cache: BLOB_COMPRESS_MAX_BYTES=0 disables compression", () =>
+  fixture(async (cache, directory) => {
+    globalThis.fetch = () => Promise.resolve(new Response(compressible));
+    const br = {
+      ...request,
+      encodable: true,
+      headers: { "accept-encoding": "br" },
+    };
+    await (await cache.response(hash(compressible), br))?.text();
+    await cache.compressionSettled();
+    const again = await cache.response(hash(compressible), br);
+    assertEquals(again?.headers.get("content-encoding"), null);
+    assertEquals(again?.headers.get("vary"), "Accept-Encoding");
+    await again?.body?.cancel();
+    assertEquals(
+      [...Deno.readDirSync(directory)].some((e) => e.name.endsWith(".br")),
+      false,
+    );
+  }, { quota: 16 * 1024, maxFileSize: 4096, compressMaxSize: 0 }));

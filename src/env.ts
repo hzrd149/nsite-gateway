@@ -113,6 +113,17 @@ function positiveInteger(name: string, fallback: number) {
   return value;
 }
 
+function nonNegativeInteger(name: string, fallback: number) {
+  const raw = Deno.env.get(name)?.trim();
+  const value = raw ? Number(raw) : fallback;
+  if (
+    (raw && !/^\d+$/.test(raw)) || !Number.isSafeInteger(value) || value < 0
+  ) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
 export const BLOB_CACHE_OPTIONS = {
   directory: Deno.env.get("BLOB_CACHE_DIR") || "./data/blobs",
   quota: positiveInteger("BLOB_CACHE_BYTES", 1024 ** 3),
@@ -127,6 +138,10 @@ export const BLOB_CACHE_OPTIONS = {
   readers: positiveInteger("BLOB_CACHE_READERS", 128),
   fillTimeout: positiveInteger("BLOB_FILL_TIMEOUT_MS", 10 * 60_000),
   stallTimeout: positiveInteger("BLOB_STALL_TIMEOUT_MS", 30_000),
+  compressMaxSize: nonNegativeInteger(
+    "BLOB_COMPRESS_MAX_BYTES",
+    16 * 1024 ** 2,
+  ),
 };
 
 export const PUBLIC_DOMAIN = Deno.env.get("PUBLIC_DOMAIN");
