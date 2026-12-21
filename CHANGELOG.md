@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 3.9.1
+
+### Patch Changes
+
 - Update the Docker image to Deno 2.9.9 to fix CVE-2026-143945 in V8's
   `JSON.parse()`.
 
