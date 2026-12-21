@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Run the Nix test suite on Deno 2.9.9 and make it available with `nix run`.
+
 ## 3.9.1
 
 ### Patch Changes
