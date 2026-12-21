@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Run the gateway on pinned Deno 2.9.9 with `nix run` or as a NixOS service, and run the unit suite with `nix run .#test`.
+## 3.10.0
+
+### Minor Changes
+
+- Run the packaged gateway with `nix run` or deploy it as a NixOS service.
 
 ## 3.9.2
 

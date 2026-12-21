@@ -1,6 +1,6 @@
 {
   "name": "@hzrd149/nsite-gateway",
-  "version": "3.9.2",
+  "version": "3.10.0",
   "exports": "./main.ts",
   "unstable": ["no-legacy-abort"],
   "compilerOptions": {
