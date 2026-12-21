@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Run the Nix test suite on Deno 2.9.9 and make it available with `nix run`.
+- Run the gateway on pinned Deno 2.9.9 with `nix run` or as a NixOS service, and run the unit suite with `nix run .#test`.
 
 ## 3.9.1
 

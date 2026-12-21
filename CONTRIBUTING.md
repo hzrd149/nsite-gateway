@@ -51,8 +51,15 @@ the regular unit run. Existing integration suites live under
 `src/services/integration/` and `src/helpers/integration/`.
 
 [CI](.github/workflows/test.yml) runs unit tests, type checking and the three
-cache integration suites on Deno 2.9.8. On x86_64 Linux, `nix run .#test` runs
-the unit tests through the included Nix flake.
+cache integration suites. On x86_64 Linux, `nix run .#test` runs the unit tests
+through the included Nix flake.
+
+For Nix packaging changes, run `nix flake check` to build the package and run
+the NixOS service test. After a dependency or runtime update, force a fresh
+dependency fetch with `nix build .#denoDeps --no-link --rebuild`. If the hash
+changes, set `denoDepsHash` in `nix/package.nix` to `lib.fakeHash`, build
+`.#denoDeps` and use the reported hash. Verify the dependency rebuild again
+before testing the final package.
 
 ## Local site requests
 

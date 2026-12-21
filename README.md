@@ -37,6 +37,9 @@ Open <http://localhost:3000> for the directory or <http://localhost:3000/health>
 for runtime status. Site requests use their own hostnames; see
 [local site requests](CONTRIBUTING.md#local-site-requests).
 
+On x86_64 Linux with Nix flakes, `NSITE_HOST=127.0.0.1 nix run` starts the
+packaged gateway. See [Nix and NixOS deployment](docs/deployment.md#nix).
+
 ## Documentation
 
 - [Configuration](docs/configuration.md): environment variables, relays,

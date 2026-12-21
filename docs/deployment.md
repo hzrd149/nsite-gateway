@@ -39,6 +39,53 @@ cancellation or request-signal abort; pre-response disconnects abort the request
 signal. See
 [Deno's migration guidance](https://docs.deno.com/go/unstable-no-legacy-abort).
 
+## Nix
+
+The flake packages the gateway for `x86_64-linux` with Deno 2.9.9 and frozen,
+vendored dependencies. From the checkout:
+
+```sh
+nix build .#nsite-gateway
+NSITE_HOST=127.0.0.1 nix run
+nix run .#test  # unit tests
+```
+
+The executable (`result/bin/nsite-gateway` after `nix build`) runs from any
+writable working directory. It uses the `gateway` permission set and reads
+configuration from the process environment. Export the settings you need; `.env`
+is not automatically loaded. Relative data and `public/` override paths are
+resolved from the working directory.
+
+### NixOS service
+
+Add `inputs.nsite-gateway.url = "github:hzrd149/nsite-gateway";` to your system
+flake. Import its module in the host configuration:
+
+```nix
+{ inputs, ... }: {
+  imports = [ inputs.nsite-gateway.nixosModules.default ];
+  services.nsite-gateway = {
+    enable = true;
+    host = "127.0.0.1";
+    port = 3000;
+    environment.PUBLIC_DOMAIN = "sites.example.com";
+    # environmentFile = "/run/secrets/nsite-gateway.env";
+  };
+}
+```
+
+This example expects `inputs` in `specialArgs`. By default the service listens
+on loopback and leaves the firewall closed. Point your TLS reverse proxy at
+`127.0.0.1:3000`. For direct access, set `host` to the desired interface address
+and `openFirewall = true`. Use `host` and `port` for listener settings so the
+firewall port matches. Use `environmentFile` for secrets: values in
+`environment` are stored in the world-readable Nix store.
+
+The dedicated service user keeps KV and SQLite state in `/var/lib/nsite-gateway`
+and the verified blob and Deno caches in `/var/cache/nsite-gateway`.
+`curl -fsS http://127.0.0.1:3000/health` checks the running service.
+`nix flake check` builds the package and smoke-tests the service in a NixOS VM.
+
 ## Published JSR package
 
 To run without cloning, prepare a `.env` file using the
