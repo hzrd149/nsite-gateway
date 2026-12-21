@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 3.9.2
+
+### Patch Changes
+
+- Pin the Nix test runner to Deno 2.9.9 to fix CVE-2026-143945.
+
 ## 3.9.1
 
 ### Patch Changes
