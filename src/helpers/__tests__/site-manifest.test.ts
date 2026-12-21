@@ -2,6 +2,7 @@ import { assertEquals } from "jsr:@std/assert";
 import type { NostrEvent } from "applesauce-core/helpers";
 import {
   getManifestAddressKey,
+  getManifestHashtreeRoot,
   getManifestIdentifier,
   getManifestPaths,
   getSnapshotParentAddress,
@@ -171,4 +172,21 @@ Deno.test("invalid path hashes cannot become fetch targets or overwrite valid pa
     ["path", "/nonhex", "g".repeat(64)],
   ]);
   assertEquals(getManifestPaths(event), new Map([["/index.html", hash]]));
+});
+
+Deno.test("getManifestHashtreeRoot extracts only valid lowercase hashtree x tags", () => {
+  const root = "c".repeat(64);
+  assertEquals(
+    getManifestHashtreeRoot(manifest([
+      ["x", "a".repeat(64), "aggregate"],
+      ["x", "not-a-hash", "hashtree"],
+      ["x", "C".repeat(64), "hashtree"],
+      ["x", root, "hashtree"],
+    ])),
+    root,
+  );
+  assertEquals(
+    getManifestHashtreeRoot(manifest([["x", "a".repeat(64), "aggregate"]])),
+    undefined,
+  );
 });

@@ -16,9 +16,16 @@ import {
 import type { ResolvedSiteAddress } from "../helpers/resolved-site.ts";
 import type { RequestLogEnv } from "../helpers/request-log.ts";
 import {
+  getManifestHashtreeRoot,
   getManifestPaths,
   resolveManifestPath,
 } from "../helpers/site-manifest.ts";
+import {
+  collectHashtreeFileChunks,
+  HASHTREE_LINK_BLOB,
+  HASHTREE_LINK_FILE,
+  resolveHashtreePath,
+} from "../helpers/hashtree.ts";
 import {
   LOADING_POLL_HEADER,
   wantsLoadingPage,
@@ -30,7 +37,12 @@ import { SiteLoading } from "../pages/site-loading.tsx";
 import { SiteNotFound } from "../pages/site-not-found.tsx";
 import { isBotUserAgent } from "../helpers/bots.ts";
 import { recordSiteEvent } from "../services/analytics.ts";
-import { streamBlob, verifiedBlobCache } from "../services/blossom.ts";
+import {
+  readVerifiedBlobBytes,
+  streamBlob,
+  streamChunkedFile,
+  verifiedBlobCache,
+} from "../services/blossom.ts";
 import {
   getManifest,
   getUserBlossomServers,
@@ -220,7 +232,68 @@ export async function handleSiteRequest(
   const manifest = await getManifest(site, 10_000);
   if (!manifest) return siteNotFound(c, url.hostname);
 
-  const match = resolveManifestPath(manifest, url.pathname);
+  const flatMatch = resolveManifestPath(manifest, url.pathname);
+  const hashtreeRoot = getManifestHashtreeRoot(manifest);
+
+  let userServersPromise: Promise<string[] | undefined> | undefined;
+  const resolveServers = async (
+    skipIfCachedHash?: string,
+  ): Promise<string[]> => {
+    if (skipIfCachedHash && verifiedBlobCache.has(skipIfCachedHash)) {
+      return getSiteBlobServers(manifest, undefined);
+    }
+    userServersPromise ??= getUserBlossomServers(manifest.pubkey, 10_000);
+    return getSiteBlobServers(manifest, await userServersPromise);
+  };
+
+  let source: string | undefined;
+  const fetchTreeBlobBytes = async (
+    sha256: string,
+    maxBytes: number,
+  ): Promise<Uint8Array | undefined> => {
+    const servers = await resolveServers(sha256);
+    return await readVerifiedBlobBytes(sha256, servers, {
+      pubkey: manifest.pubkey,
+      blossomProxy: BLOSSOM_PROXY,
+      signal: request.signal,
+      observation: c.get("blobObservation"),
+      maxBytes,
+      onSource: (server) => source = server,
+    });
+  };
+
+  let match: {
+    path: string;
+    sha256: string;
+    linkType: 0 | 1;
+    is404: boolean;
+  } | undefined = flatMatch
+    ? { ...flatMatch, linkType: HASHTREE_LINK_BLOB }
+    : undefined;
+
+  if ((!match || match.is404) && hashtreeRoot) {
+    const treeResolution = await resolveHashtreePath(
+      hashtreeRoot,
+      url.pathname,
+      fetchTreeBlobBytes,
+    );
+    if (treeResolution.status === "found") {
+      match = {
+        path: treeResolution.match.path,
+        sha256: treeResolution.match.sha256,
+        linkType: treeResolution.match.linkType,
+        is404: treeResolution.match.is404,
+      };
+    } else if (treeResolution.status === "unavailable" && !match) {
+      recordSiteEvent(manifest.pubkey, identifier, "unavailable");
+      recordServe(site, url.pathname, { status: 502, result: "unavailable" });
+      return badGateway();
+    } else if (treeResolution.status === "invalid" && !match) {
+      revalidateManifest(site);
+      return siteNotFound(c, url.hostname);
+    }
+  }
+
   // A path missing from the cached manifest may be in a newer version, so
   // check the publisher's relays early (rate limited per site)
   if (!match || match.is404) revalidateManifest(site);
@@ -254,12 +327,6 @@ export async function handleSiteRequest(
     );
   }
 
-  // The author's server list is only needed to fill a blob not yet on disk.
-  const userServers = verifiedBlobCache.has(match.sha256)
-    ? undefined
-    : await getUserBlossomServers(manifest.pubkey, 10_000);
-  const servers = getSiteBlobServers(manifest, userServers);
-
   // The manifest path determines MIME type; unknown extensions use the local
   // cache's application/octet-stream rather than an untrusted source's headers.
   const pathMime = contentType(extname(match.path));
@@ -277,17 +344,47 @@ export async function handleSiteRequest(
   }
 
   // Fill if necessary, then serve only verified local bytes.
-  let source: string | undefined;
-  const upstream = await streamBlob(match.sha256, servers, {
-    method,
-    headers: requestHeaders,
-    pubkey: manifest.pubkey,
-    blossomProxy: BLOSSOM_PROXY,
-    signal: request.signal,
-    observation: c.get("blobObservation"),
-    encodable: isCompressibleType(pathMime),
-    onSource: (server) => source = server,
-  });
+  let upstream: Response | undefined;
+  if (match.linkType === HASHTREE_LINK_FILE) {
+    const plan = await collectHashtreeFileChunks(
+      match.sha256,
+      fetchTreeBlobBytes,
+    );
+    if (plan.status === "invalid") {
+      revalidateManifest(site);
+      return siteNotFound(c, url.hostname);
+    }
+    if (plan.status === "ok") {
+      const servers = await resolveServers(plan.chunks[0]?.sha256);
+      upstream = await streamChunkedFile(
+        match.sha256,
+        plan.chunks,
+        plan.totalSize,
+        servers,
+        {
+          method,
+          headers: requestHeaders,
+          pubkey: manifest.pubkey,
+          blossomProxy: BLOSSOM_PROXY,
+          signal: request.signal,
+          observation: c.get("blobObservation"),
+          onSource: (server) => source = server,
+        },
+      );
+    }
+  } else {
+    const servers = await resolveServers(match.sha256);
+    upstream = await streamBlob(match.sha256, servers, {
+      method,
+      headers: requestHeaders,
+      pubkey: manifest.pubkey,
+      blossomProxy: BLOSSOM_PROXY,
+      signal: request.signal,
+      observation: c.get("blobObservation"),
+      encodable: isCompressibleType(pathMime),
+      onSource: (server) => source = server,
+    });
+  }
 
   if (!upstream || upstream.status >= 500) {
     recordSiteEvent(manifest.pubkey, identifier, "unavailable");

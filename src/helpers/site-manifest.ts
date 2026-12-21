@@ -109,6 +109,16 @@ export function resolveManifestPath(
   return undefined;
 }
 
+/** Returns the verified SHA-256 root hash of an optional Hashtree directory manifest */
+export function getManifestHashtreeRoot(
+  manifest: NostrEvent,
+): string | undefined {
+  const tag = manifest.tags.find(
+    (t) => t[0] === "x" && t[2] === "hashtree" && isBlobHash(t[1]),
+  );
+  return tag?.[1];
+}
+
 /** Returns the relays listed in a manifest event */
 export function getManifestRelays(manifest: NostrEvent): string[] {
   return getRelaysFromList(manifest);

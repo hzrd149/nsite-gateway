@@ -2,6 +2,15 @@ import { BLOB_CACHE_OPTIONS } from "../env.ts";
 import { isBlobHash, parseBlossomURL } from "../helpers/blossom.ts";
 import logger from "../helpers/debug.ts";
 import {
+  type HashtreeFileChunk,
+  parseSingleByteRange,
+  selectChunkSlices,
+} from "../helpers/hashtree.ts";
+import {
+  createStrongEtag,
+  hasMatchingIfNoneMatch,
+} from "../helpers/http-cache.ts";
+import {
   type BlobObservation,
   logFields,
   logValue,
@@ -236,4 +245,207 @@ export async function streamBlob(
     log("Cache fill failed: %s", logValue(error));
     return undefined;
   }
+}
+
+/**
+ * Fetches a verified Blossom blob into memory (bounded by `maxBytes`) for
+ * decoding small Hashtree manifests.
+ */
+export async function readVerifiedBlobBytes(
+  sha256: string,
+  servers: string[],
+  init: {
+    pubkey: string;
+    blossomProxy?: string;
+    signal?: AbortSignal;
+    observation?: BlobObservation;
+    maxBytes: number;
+    onSource?: (server: string) => void;
+  },
+): Promise<Uint8Array | undefined> {
+  const response = await streamBlob(sha256, servers, {
+    method: "GET",
+    pubkey: init.pubkey,
+    blossomProxy: init.blossomProxy,
+    signal: init.signal,
+    observation: init.observation,
+    encodable: false,
+    onSource: init.onSource,
+  });
+  if (!response) return undefined;
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    return undefined;
+  }
+  const declaredLength = Number(
+    response.headers.get("content-length") ?? "NaN",
+  );
+  if (Number.isFinite(declaredLength) && declaredLength > init.maxBytes) {
+    await response.body?.cancel();
+    return undefined;
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.length > init.maxBytes) return undefined;
+  return bytes;
+}
+
+/**
+ * Streams a chunked Hashtree file (`t = 1`) from verified Blossom chunks,
+ * supporting HEAD, ETag revalidation, and single byte ranges.
+ */
+export async function streamChunkedFile(
+  fileHash: string,
+  chunks: readonly HashtreeFileChunk[],
+  totalSize: number,
+  servers: string[],
+  init: {
+    method?: string;
+    headers?: HeadersInit;
+    pubkey: string;
+    blossomProxy?: string;
+    signal?: AbortSignal;
+    observation?: BlobObservation;
+    onSource?: (server: string) => void;
+  },
+): Promise<Response | undefined> {
+  const method = init.method === "HEAD" ? "HEAD" : "GET";
+  const incoming = new Headers(init.headers);
+  const etag = createStrongEtag(fileHash);
+  const baseHeaders = new Headers({
+    "accept-ranges": "bytes",
+    etag,
+  });
+
+  if (hasMatchingIfNoneMatch(incoming, etag)) {
+    return new Response(null, { status: 304, headers: baseHeaders });
+  }
+
+  let start = 0;
+  let end = totalSize > 0 ? totalSize - 1 : -1;
+  let status = 200;
+
+  const rangeHeader = incoming.get("range");
+  const ifRange = incoming.get("if-range");
+  const rangeAllowed = method !== "HEAD" &&
+    rangeHeader !== null &&
+    (!ifRange || ifRange.trim() === etag);
+
+  if (rangeAllowed) {
+    const parsed = parseSingleByteRange(rangeHeader, totalSize);
+    if (parsed === "unsatisfiable") {
+      baseHeaders.set("content-range", `bytes */${totalSize}`);
+      return new Response(null, { status: 416, headers: baseHeaders });
+    }
+    if (parsed !== "none") {
+      start = parsed.start;
+      end = parsed.end;
+      status = 206;
+      baseHeaders.set("content-range", `bytes ${start}-${end}/${totalSize}`);
+    }
+  }
+
+  const contentLength = end >= start ? end - start + 1 : 0;
+  baseHeaders.set("content-length", String(contentLength));
+
+  if (method === "HEAD" || contentLength === 0) {
+    return new Response(null, { status, headers: baseHeaders });
+  }
+
+  const slices = selectChunkSlices(chunks, start, end);
+  if (slices.length === 0) {
+    return new Response(null, { status, headers: baseHeaders });
+  }
+
+  async function openSlice(
+    slice: typeof slices[number],
+  ): Promise<Response | undefined> {
+    const expectedLength = slice.sliceEnd - slice.sliceStart + 1;
+    const headers = new Headers();
+    if (slice.sliceStart > 0 || slice.sliceEnd < slice.chunkSize - 1) {
+      headers.set("range", `bytes=${slice.sliceStart}-${slice.sliceEnd}`);
+    }
+    const chunkResponse = await streamBlob(slice.sha256, servers, {
+      method: "GET",
+      headers,
+      pubkey: init.pubkey,
+      blossomProxy: init.blossomProxy,
+      signal: init.signal,
+      observation: init.observation,
+      encodable: false,
+      onSource: init.onSource,
+    });
+    if (!chunkResponse) return undefined;
+    if (chunkResponse.status >= 500) return chunkResponse;
+    if (chunkResponse.status !== 200 && chunkResponse.status !== 206) {
+      await chunkResponse.body?.cancel();
+      return undefined;
+    }
+    const actualLength = Number(
+      chunkResponse.headers.get("content-length") ?? "NaN",
+    );
+    if (actualLength !== expectedLength) {
+      await chunkResponse.body?.cancel();
+      return undefined;
+    }
+    return chunkResponse;
+  }
+
+  // Open only the first chunk before committing headers so immediate failures
+  // return 502/503 cleanly while holding at most one cache reader at a time.
+  const firstResponse = await openSlice(slices[0]);
+  if (!firstResponse) return undefined;
+  if (firstResponse.status >= 500) return firstResponse;
+
+  let sliceIndex = 0;
+  let currentResponse: Response | undefined = firstResponse;
+  let currentReader: ReadableStreamDefaultReader<Uint8Array> | undefined =
+    firstResponse.body?.getReader();
+
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (true) {
+        if (!currentReader) {
+          sliceIndex++;
+          if (sliceIndex >= slices.length) {
+            controller.close();
+            return;
+          }
+          const next = await openSlice(slices[sliceIndex]);
+          if (!next || next.status >= 500) {
+            await next?.body?.cancel();
+            controller.error(
+              new Error(`Missing chunk ${slices[sliceIndex].sha256}`),
+            );
+            return;
+          }
+          currentResponse = next;
+          currentReader = next.body?.getReader();
+          if (!currentReader) continue;
+        }
+        const { done, value } = await currentReader.read();
+        if (done) {
+          currentReader.releaseLock();
+          currentReader = undefined;
+          currentResponse = undefined;
+          continue;
+        }
+        if (value && value.length > 0) {
+          controller.enqueue(value);
+          return;
+        }
+      }
+    },
+    async cancel() {
+      if (currentReader) {
+        await currentReader.cancel().catch(() => {});
+        currentReader.releaseLock();
+        currentReader = undefined;
+      } else if (currentResponse) {
+        await currentResponse.body?.cancel().catch(() => {});
+      }
+      currentResponse = undefined;
+    },
+  });
+
+  return new Response(body, { status, headers: baseHeaders });
 }

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Minor Changes
+
+- Resolve optional unencrypted Hashtree directory roots (`["x", "<sha256>", "hashtree"]`)
+  on NIP-5A site manifests and snapshots, including `t = 2` directories, `t = 3`
+  directory fanout nodes, and `t = 1` chunked files served through the verified
+  Blossom blob cache with `HEAD`, `ETag`, and byte-range support.
+
 ## 3.9.0
 
 ### Minor Changes
