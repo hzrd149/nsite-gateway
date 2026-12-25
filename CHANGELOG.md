@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Patch Changes
+
+- Load sites faster on the first visit. Looking up a publisher's relay list and
+  Blossom server list took 10 seconds each, even when relays had answered.
+- Find sites and snapshots when one of the relays asked is down. The gateway
+  waited for that relay until the lookup timed out, and could then show the site
+  as not found.
+- Pick up newer relay and Blossom server lists on the hourly recheck, which
+  never asked relays for a list that was already loaded.
+
 ## 3.10.0
 
 ### Minor Changes

@@ -2,8 +2,10 @@
 // Run with `deno task test:blob-cache`.
 import { assertEquals, assertRejects } from "jsr:@std/assert";
 import { Hono } from "@hono/hono";
+import type { Filter, NostrEvent } from "applesauce-core/helpers";
 import { PrivateKeySigner } from "applesauce-signers";
 import { createHash } from "node:crypto";
+import { from, merge, Subject } from "rxjs";
 import {
   type BlobObservation,
   newBlobObservation,
@@ -15,6 +17,7 @@ import {
 Deno.env.set("CACHE_PATH", ":memory:");
 Deno.env.set("STATS_PATH", ":memory:");
 Deno.env.set("CACHE_RELAYS", "wss://cache.example");
+Deno.env.set("NOSTR_RELAYS", "wss://relay.example.com");
 Deno.env.set("BLOSSOM_PROXY", "https://proxy.example/");
 const directory = await Deno.makeTempDir();
 Deno.env.set("BLOB_CACHE_DIR", directory);
@@ -176,6 +179,140 @@ Deno.test("blob source caches isolate publishers", async (t) => {
     );
 
     await t.step(
+      "first visits don't wait for the timeout or for relays that are down",
+      async () => {
+        const {
+          eventStore,
+          getManifest,
+          getUserBlossomServers,
+          getUserOutboxes,
+          pool,
+        } = await import("../nostr.ts");
+        const now = Math.floor(Date.now() / 1000);
+        const outbox = "wss://outbox.example.com/";
+        const down = "wss://down.example.com/";
+        const isDown = new Set([down]);
+        /** Events on the publisher's own relay, and on the default relays */
+        const onOutbox: NostrEvent[] = [];
+        const onDefaults: NostrEvent[] = [];
+        /** Ends the requests to relays that never answered */
+        const release = new Subject<never>();
+
+        const publisher = async () => {
+          const signer = new PrivateKeySigner();
+          const sign = (kind: number, tags: string[][], created_at = now) =>
+            signer.signEvent({ kind, created_at, content: "", tags });
+          return { pubkey: await signer.getPublicKey(), sign };
+        };
+        const quickly = async <T>(lookup: Promise<T>): Promise<T> => {
+          const started = performance.now();
+          const result = await lookup;
+          assertEquals(performance.now() - started < 5_000, true, "too slow");
+          return result;
+        };
+
+        const originalRequest = pool.request;
+        pool.request = ((relays: string[], filters: Filter[]) =>
+          merge(...relays.map((relay) =>
+            isDown.has(relay) ? release : from(
+              (relay === outbox ? onOutbox : onDefaults).filter((event) =>
+                filters.some((filter) =>
+                  filter.ids?.includes(event.id) ||
+                  filter.kinds?.includes(event.kind) &&
+                    filter.authors?.includes(event.pubkey)
+                )
+              ),
+            )
+          ))) as unknown as typeof pool.request;
+
+        try {
+          await Promise.all([
+            // Lists that nobody published
+            (async () => {
+              const { pubkey } = await publisher();
+              assertEquals(
+                await quickly(getUserOutboxes(pubkey, 10_000)),
+                undefined,
+              );
+            })(),
+            // Snapshots look up servers without knowing the relay list yet
+            (async () => {
+              const { pubkey, sign } = await publisher();
+              onDefaults.push(await sign(10002, [["r", outbox]]));
+              onOutbox.push(
+                await sign(10063, [["server", "https://files.example"]]),
+              );
+              assertEquals(
+                await quickly(getUserBlossomServers(pubkey, 10_000)),
+                ["https://files.example/"],
+              );
+            })(),
+            // A list that is already stored is still checked for a newer one
+            (async () => {
+              const { pubkey, sign } = await publisher();
+              eventStore.add(
+                await sign(
+                  10063,
+                  [["server", "https://old.example"]],
+                  now - 60,
+                ),
+              );
+              onDefaults.push(
+                await sign(10063, [["server", "https://new.example"]]),
+              );
+              assertEquals(
+                await quickly(getUserBlossomServers(pubkey, 10_000)),
+                ["https://new.example/"],
+              );
+            })(),
+          ]);
+
+          // The publisher's only relay is down, but the default ones answer
+          const { pubkey, sign } = await publisher();
+          const site = await sign(35128, [["d", "blog"]]);
+          onDefaults.push(
+            site,
+            await sign(10002, [["r", down]]),
+            await sign(10063, [["server", "https://files.example"]]),
+          );
+          const address = { pubkey, kind: 35128, identifier: "blog" };
+          assertEquals(
+            (await quickly(
+              getManifest({ type: "replaceable", ...address }, 10_000),
+            ))?.id,
+            site.id,
+          );
+          assertEquals(
+            await quickly(getUserBlossomServers(pubkey, 10_000)),
+            ["https://files.example/"],
+          );
+
+          // One default relay is down too
+          isDown.add("wss://relay.example.com/");
+          const snapshot = await sign(5128, []);
+          onDefaults.push(snapshot);
+          assertEquals(
+            (await quickly(
+              getManifest({ type: "snapshot", id: snapshot.id }, 10_000),
+            ))?.id,
+            snapshot.id,
+          );
+
+          // The timeout still applies when nothing is found
+          const started = performance.now();
+          assertEquals(
+            await getUserOutboxes((await publisher()).pubkey, 1_000),
+            undefined,
+          );
+          assertEquals(performance.now() - started < 2_000, true);
+        } finally {
+          release.complete();
+          pool.request = originalRequest;
+        }
+      },
+    );
+
+    await t.step(
       "snapshot routes use the manifest publisher for sources and proxy hints",
       async () => {
         await resetCache();
@@ -214,7 +351,8 @@ Deno.test("blob source caches isolate publishers", async (t) => {
           });
           app.all(
             "*",
-            (c) => handleSiteRequest(c, { type: "snapshot", id: manifest.id }),
+            (c) =>
+              handleSiteRequest(c, { type: "snapshot", id: manifest.id }),
           );
           const response = await app.request(
             "https://gateway.example/file.txt",

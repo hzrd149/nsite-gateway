@@ -13,9 +13,20 @@ import {
   relaySet,
 } from "applesauce-core/helpers";
 import type { NostrEvent } from "applesauce-core/helpers";
-import { createEventLoaderForStore } from "applesauce-loaders/loaders";
+import {
+  createEventLoaderForStore,
+  type LoadableAddressPointer,
+} from "applesauce-loaders/loaders";
 import { RelayPool } from "applesauce-relay";
-import { filter, type Subscription, takeUntil, timer } from "rxjs";
+import {
+  connect,
+  delay,
+  filter,
+  type Subscription,
+  take,
+  takeUntil,
+  timer,
+} from "rxjs";
 import {
   CACHE_RELAYS,
   LOOKUP_RELAYS,
@@ -281,6 +292,36 @@ export async function getUserProfile(
   return profile;
 }
 
+/**
+ * How long to wait for a newer copy once a relay sent one. Copies that arrive
+ * later still reach the store and are used by the next request.
+ */
+const NEWER_COPY_GRACE = 500;
+
+/**
+ * Asks relays for a replaceable event and adds newer copies to the store. Ends
+ * once the relays have answered, or shortly after the first copy, so a relay
+ * that is down doesn't hold up the others. The store's own observables stay
+ * open for updates, so waiting for those would always take the full timeout.
+ */
+async function loadReplaceable(
+  pointer: Omit<LoadableAddressPointer, "cache">,
+  timeout: number,
+): Promise<void> {
+  await lastValueFrom(
+    eventLoader({ ...pointer, cache: false }).pipe(
+      connect((copies) =>
+        copies.pipe(
+          takeUntil(copies.pipe(take(1), delay(NEWER_COPY_GRACE))),
+        )
+      ),
+      // Add hard timeout
+      takeUntil(timer(timeout)),
+    ),
+    { defaultValue: undefined },
+  );
+}
+
 const outboxesChecked = new Map<string, Date>();
 
 /** Gets a user's outbox relays */
@@ -299,19 +340,13 @@ export async function getUserOutboxes(
   log(`Fetching outboxes for ${pubkey}`);
 
   // Otherwise, fetch the latest outboxes
-  const user = castUser(pubkey, eventStore);
-  const outboxes = await lastValueFrom(
-    user.outboxes$.pipe(
-      // Add hard timeout
-      takeUntil(timer(timeout)),
-    ),
-    { defaultValue: undefined },
-  );
+  await loadReplaceable({ kind: kinds.RelayList, pubkey }, timeout);
 
   // Set the last checked time
   outboxesChecked.set(pubkey, new Date());
 
-  return outboxes;
+  const list = eventStore.getReplaceable(kinds.RelayList, pubkey);
+  return list && getOutboxes(list);
 }
 
 const blossomServersChecked = new Map<string, Date>();
@@ -332,19 +367,35 @@ export async function getUserBlossomServers(pubkey: string, timeout = 5_000) {
   log(`Fetching blossom servers for ${pubkey}`);
 
   // Otherwise, fetch the latest blossom servers
-  const user = castUser(pubkey, eventStore);
-  const servers = await lastValueFrom(
-    user.blossomServers$.pipe(
-      // Add hard timeout
-      takeUntil(timer(timeout)),
-    ),
-    { defaultValue: undefined },
-  );
+  const deadline = Date.now() + timeout;
+  const load = (outboxes?: string[]) =>
+    loadReplaceable(
+      {
+        kind: BLOSSOM_SERVER_LIST_KIND,
+        pubkey,
+        // Ask the lookup relays too, in case an outbox is down
+        relays: outboxes && relaySet(outboxes, LOOKUP_RELAYS),
+      },
+      Math.max(0, deadline - Date.now()),
+    );
+  const relayList = eventStore.getReplaceable(kinds.RelayList, pubkey);
+  if (relayList) {
+    await load(getOutboxes(relayList));
+  } else {
+    // Snapshots load without the relay list, so look it up alongside
+    await Promise.all([
+      load(),
+      getUserOutboxes(pubkey, timeout).then((outboxes) =>
+        outboxes?.length ? load(outboxes) : undefined
+      ),
+    ]);
+  }
 
   // Set the last checked time
   blossomServersChecked.set(pubkey, new Date());
 
-  return servers?.map((server) => server.toString());
+  const list = eventStore.getReplaceable(BLOSSOM_SERVER_LIST_KIND, pubkey);
+  return list && getBlossomServers(list.tags);
 }
 
 /** Returns a site manifest already in the event store, without network I/O */
@@ -377,24 +428,16 @@ async function fetchReplaceableManifest(
   timeout: number,
 ): Promise<NostrEvent | undefined> {
   const outboxes = await getUserOutboxes(address.pubkey, timeout);
-  const relays = relaySet(outboxes, address.relays);
+  // Ask the default relays too, in case an outbox is down
+  const relays = relaySet(outboxes, address.relays, NOSTR_RELAYS);
 
   log(
     `Loading manifest ${getReplaceableAddressFromPointer(address)} from ${
       relays.join(", ")
     }`,
   );
-  // The loader adds newer events to the store and skips ones already there
-  return await lastValueFrom(
-    eventLoader(
-      // Load the address pointer from the outboxes and default relays
-      { ...address, relays: relaySet(relays), cache: false },
-    ).pipe(
-      // Add hard timeout
-      takeUntil(timer(timeout)),
-    ),
-    { defaultValue: undefined },
-  );
+  await loadReplaceable({ ...address, relays }, timeout);
+  return getCachedManifest(address);
 }
 
 export type ReplaceableManifestOptions = {
@@ -453,7 +496,8 @@ export async function getSnapshotManifest(
     `Loading snapshot manifest ${snapshot.id} from ${relays.join(", ")}`,
   );
 
-  return await lastValueFrom(
+  // Snapshots never change, so the first copy is enough
+  return await firstValueFrom(
     eventLoader(
       { ...snapshot, relays: relaySet(relays), cache: false },
     ).pipe(
