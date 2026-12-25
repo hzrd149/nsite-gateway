@@ -13,7 +13,10 @@ import {
   relaySet,
 } from "applesauce-core/helpers";
 import type { NostrEvent } from "applesauce-core/helpers";
-import { createEventLoaderForStore } from "applesauce-loaders/loaders";
+import {
+  createAddressLoader,
+  createEventLoaderForStore,
+} from "applesauce-loaders/loaders";
 import { RelayPool } from "applesauce-relay";
 import { filter, type Subscription, takeUntil, timer } from "rxjs";
 import {
@@ -49,10 +52,13 @@ import { ManifestChecks } from "../helpers/manifest-checks.ts";
 import { onShutdown } from "../helpers/shutdown.ts";
 import {
   getManifestIdentifier,
-  MANIFEST_SNAPSHOT_KIND,
+  getManifestKindsForAddress,
+  getNewestManifest,
   NAMED_SITE_MANIFEST_KIND,
   ROOT_SITE_MANIFEST_KIND,
+  SNAPSHOT_KINDS,
 } from "../helpers/site-manifest.ts";
+import { settleWithGrace } from "../helpers/settle-with-grace.ts";
 import { statsDb } from "./stats-db.ts";
 
 const log = logger.extend("nostr");
@@ -101,6 +107,18 @@ onShutdown(() => {
 
 /** Create generic single event loader for the event store */
 export const eventLoader = createEventLoaderForStore(eventStore, pool, {
+  bufferTime: 500,
+  lookupRelays: LOOKUP_RELAYS,
+  extraRelays: relaySet(NOSTR_RELAYS),
+});
+
+/**
+ * Looks up a site's Hashtree manifest. It is separate from `eventLoader` so
+ * the two formats load in separate batches: a batch only completes once every
+ * relay was asked for its missing addresses, and most sites have one format.
+ */
+const hashtreeManifestLoader = createAddressLoader(pool, {
+  eventStore,
   bufferTime: 500,
   lookupRelays: LOOKUP_RELAYS,
   extraRelays: relaySet(NOSTR_RELAYS),
@@ -347,20 +365,23 @@ export async function getUserBlossomServers(pubkey: string, timeout = 5_000) {
   return servers?.map((server) => server.toString());
 }
 
-/** Returns a site manifest already in the event store, without network I/O */
+/**
+ * Returns the newest site manifest of either format already in the event
+ * store, without network I/O
+ */
 export function getCachedManifest(
   address: ResolvedSiteAddress,
 ): NostrEvent | undefined {
   if (address.type === "snapshot") {
     return eventStore
-      .getTimeline({ kinds: [MANIFEST_SNAPSHOT_KIND] })
+      .getTimeline({ kinds: SNAPSHOT_KINDS })
       .find((event) => event.id === address.id);
   }
 
-  return eventStore.getReplaceable(
-    address.kind,
-    address.pubkey,
-    address.identifier,
+  return getNewestManifest(
+    getManifestKindsForAddress(address.kind).map((kind) =>
+      eventStore.getReplaceable(kind, address.pubkey, address.identifier)
+    ),
   );
 }
 
@@ -371,7 +392,16 @@ const manifestChecks = new ManifestChecks<NostrEvent | undefined>({
   minInterval: 30_000,
 });
 
-/** Fetches a replaceable manifest from the publisher's outboxes, relay hints and NOSTR_RELAYS */
+/**
+ * How long to wait for the other manifest format once one was found. Events
+ * that arrive later still reach the store and are used by the next request.
+ */
+const OTHER_FORMAT_GRACE = 300;
+
+/**
+ * Fetches a site's flat and Hashtree manifests from the publisher's outboxes,
+ * relay hints and NOSTR_RELAYS
+ */
 async function fetchReplaceableManifest(
   address: ReplaceableSiteAddress,
   timeout: number,
@@ -384,17 +414,31 @@ async function fetchReplaceableManifest(
       relays.join(", ")
     }`,
   );
-  // The loader adds newer events to the store and skips ones already there
-  return await lastValueFrom(
-    eventLoader(
-      // Load the address pointer from the outboxes and default relays
-      { ...address, relays: relaySet(relays), cache: false },
-    ).pipe(
-      // Add hard timeout
-      takeUntil(timer(timeout)),
-    ),
-    { defaultValue: undefined },
-  );
+  const [flatKind, hashtreeKind] = getManifestKindsForAddress(address.kind);
+  // The loaders add newer events to the store and skip ones already there
+  const load = (loader: typeof hashtreeManifestLoader, kind: number) =>
+    lastValueFrom(
+      loader(
+        // Load the address pointer from the outboxes and default relays
+        {
+          ...address,
+          kind,
+          // Root sites have no `d` tag, so relays match nothing for an empty one
+          identifier: address.identifier || undefined,
+          relays: relaySet(relays),
+          cache: false,
+        },
+      ).pipe(
+        // Add hard timeout
+        takeUntil(timer(timeout)),
+      ),
+      { defaultValue: undefined },
+    );
+  const lookups = [load(eventLoader, flatKind)];
+  if (hashtreeKind !== undefined) {
+    lookups.push(load(hashtreeManifestLoader, hashtreeKind));
+  }
+  return getNewestManifest(await settleWithGrace(lookups, OTHER_FORMAT_GRACE));
 }
 
 export type ReplaceableManifestOptions = {

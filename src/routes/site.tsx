@@ -18,12 +18,13 @@ import type { RequestLogEnv } from "../helpers/request-log.ts";
 import {
   getManifestHashtreeRoot,
   getManifestPaths,
+  isHashtreeManifest,
   resolveManifestPath,
 } from "../helpers/site-manifest.ts";
 import {
   collectHashtreeFileChunks,
-  HASHTREE_LINK_BLOB,
   HASHTREE_LINK_FILE,
+  type HashtreePathMatch,
   resolveHashtreePath,
 } from "../helpers/hashtree.ts";
 import {
@@ -38,6 +39,7 @@ import { SiteNotFound } from "../pages/site-not-found.tsx";
 import { isBotUserAgent } from "../helpers/bots.ts";
 import { recordSiteEvent } from "../services/analytics.ts";
 import {
+  InvalidHashtreeObjectError,
   readVerifiedBlobBytes,
   streamBlob,
   streamChunkedFile,
@@ -232,9 +234,6 @@ export async function handleSiteRequest(
   const manifest = await getManifest(site, 10_000);
   if (!manifest) return siteNotFound(c, url.hostname);
 
-  const flatMatch = resolveManifestPath(manifest, url.pathname);
-  const hashtreeRoot = getManifestHashtreeRoot(manifest);
-
   let userServersPromise: Promise<string[] | undefined> | undefined;
   const resolveServers = async (
     skipIfCachedHash?: string,
@@ -262,37 +261,30 @@ export async function handleSiteRequest(
     });
   };
 
-  let match: {
-    path: string;
-    sha256: string;
-    linkType: 0 | 1;
-    is404: boolean;
-  } | undefined = flatMatch
-    ? { ...flatMatch, linkType: HASHTREE_LINK_BLOB }
-    : undefined;
+  const invalidSite = () => {
+    revalidateManifest(site);
+    return siteNotFound(c, url.hostname);
+  };
 
-  if ((!match || match.is404) && hashtreeRoot) {
-    const treeResolution = await resolveHashtreePath(
-      hashtreeRoot,
+  /** Set when the file comes from a Hashtree directory */
+  let treeMatch: HashtreePathMatch | undefined;
+  if (isHashtreeManifest(manifest)) {
+    const root = getManifestHashtreeRoot(manifest);
+    if (!root) return invalidSite();
+    const resolution = await resolveHashtreePath(
+      root,
       url.pathname,
       fetchTreeBlobBytes,
     );
-    if (treeResolution.status === "found") {
-      match = {
-        path: treeResolution.match.path,
-        sha256: treeResolution.match.sha256,
-        linkType: treeResolution.match.linkType,
-        is404: treeResolution.match.is404,
-      };
-    } else if (treeResolution.status === "unavailable" && !match) {
+    if (resolution.status === "invalid") return invalidSite();
+    if (resolution.status === "unavailable") {
       recordSiteEvent(manifest.pubkey, identifier, "unavailable");
       recordServe(site, url.pathname, { status: 502, result: "unavailable" });
       return badGateway();
-    } else if (treeResolution.status === "invalid" && !match) {
-      revalidateManifest(site);
-      return siteNotFound(c, url.hostname);
     }
+    if (resolution.status === "found") treeMatch = resolution.match;
   }
+  const match = treeMatch ?? resolveManifestPath(manifest, url.pathname);
 
   // A path missing from the cached manifest may be in a newer version, so
   // check the publisher's relays early (rate limited per site)
@@ -345,32 +337,46 @@ export async function handleSiteRequest(
 
   // Fill if necessary, then serve only verified local bytes.
   let upstream: Response | undefined;
-  if (match.linkType === HASHTREE_LINK_FILE) {
-    const plan = await collectHashtreeFileChunks(
-      match.sha256,
-      fetchTreeBlobBytes,
-    );
-    if (plan.status === "invalid") {
-      revalidateManifest(site);
-      return siteNotFound(c, url.hostname);
-    }
+  if (
+    treeMatch && (treeMatch.key || treeMatch.linkType === HASHTREE_LINK_FILE)
+  ) {
+    const plan = treeMatch.linkType === HASHTREE_LINK_FILE
+      ? await collectHashtreeFileChunks(treeMatch, fetchTreeBlobBytes)
+      // An encrypted single-blob file is decrypted like a one-chunk file
+      : {
+        status: "ok" as const,
+        chunks: [treeMatch],
+        totalSize: treeMatch.size,
+      };
+    if (plan.status === "invalid") return invalidSite();
     if (plan.status === "ok") {
-      const servers = await resolveServers(plan.chunks[0]?.sha256);
-      upstream = await streamChunkedFile(
-        match.sha256,
-        plan.chunks,
-        plan.totalSize,
-        servers,
-        {
-          method,
-          headers: requestHeaders,
-          pubkey: manifest.pubkey,
-          blossomProxy: BLOSSOM_PROXY,
-          signal: request.signal,
-          observation: c.get("blobObservation"),
-          onSource: (server) => source = server,
-        },
+      // The author's server list is only skippable when nothing needs filling
+      const uncached = plan.chunks.find((chunk) =>
+        !verifiedBlobCache.has(chunk.sha256)
       );
+      const servers = await resolveServers(
+        (uncached ?? plan.chunks[0])?.sha256,
+      );
+      try {
+        upstream = await streamChunkedFile(
+          treeMatch.sha256,
+          plan.chunks,
+          plan.totalSize,
+          servers,
+          {
+            method,
+            headers: requestHeaders,
+            pubkey: manifest.pubkey,
+            blossomProxy: BLOSSOM_PROXY,
+            signal: request.signal,
+            observation: c.get("blobObservation"),
+            onSource: (server) => source = server,
+          },
+        );
+      } catch (error) {
+        if (error instanceof InvalidHashtreeObjectError) return invalidSite();
+        throw error;
+      }
     }
   } else {
     const servers = await resolveServers(match.sha256);

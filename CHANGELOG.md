@@ -4,10 +4,17 @@
 
 ### Minor Changes
 
-- Resolve optional unencrypted Hashtree directory roots (`["x", "<sha256>", "hashtree"]`)
-  on NIP-5A site manifests and snapshots, including `t = 2` directories, `t = 3`
-  directory fanout nodes, and `t = 1` chunked files served through the verified
-  Blossom blob cache with `HEAD`, `ETag`, and byte-range support.
+- Serve sites whose files are listed in a Hashtree directory on Blossom, from
+  manifest kinds `15138` (root), `35138` (named) and `5138` (snapshot). Large
+  directories, chunked files, `HEAD`, `ETag` and byte ranges are supported.
+  Encrypted trees are decrypted with the key in the manifest's `key` tag. When a
+  site has both a flat and a Hashtree manifest, the newest is used.
+
+### Patch Changes
+
+- Find root sites on the publisher's relays. Lookups asked for an empty `d` tag,
+  which root manifests don't have, so only root sites already found by relay
+  sync could be served.
 
 ## 3.9.0
 

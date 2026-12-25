@@ -1,7 +1,8 @@
-import { assertEquals, assertThrows } from "jsr:@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
 import {
   collectHashtreeFileChunks,
   decodeHashtreeManifest,
+  decryptHashtreeBlob,
   HASHTREE_LINK_BLOB,
   HASHTREE_LINK_DIR,
   HASHTREE_LINK_FANOUT,
@@ -10,105 +11,13 @@ import {
   resolveHashtreePath,
   selectChunkSlices,
 } from "../hashtree.ts";
-
-function hexToBytes(hex: string): Uint8Array {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-// Minimal canonical MessagePack encoder for test fixtures matching hashtree-spec.
-function encodeUint(value: number): Uint8Array {
-  if (value < 128) return new Uint8Array([value]);
-  if (value < 256) return new Uint8Array([0xcc, value]);
-  if (value < 65536) return new Uint8Array([0xcd, value >> 8, value & 0xff]);
-  return new Uint8Array([
-    0xce,
-    (value >>> 24) & 0xff,
-    (value >>> 16) & 0xff,
-    (value >>> 8) & 0xff,
-    value & 0xff,
-  ]);
-}
-
-function encodeStr(value: string): Uint8Array {
-  const bytes = new TextEncoder().encode(value);
-  if (bytes.length < 32) return new Uint8Array([0xa0 + bytes.length, ...bytes]);
-  return new Uint8Array([0xd9, bytes.length, ...bytes]);
-}
-
-function encodeBin(bytes: Uint8Array): Uint8Array {
-  return new Uint8Array([0xc4, bytes.length, ...bytes]);
-}
-
-function concat(parts: Uint8Array[]): Uint8Array {
-  const total = parts.reduce((sum, p) => sum + p.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
-
-function encodeMap(entries: [string, Uint8Array][]): Uint8Array {
-  return concat([
-    new Uint8Array([0x80 + entries.length]),
-    ...entries.flatMap(([k, v]) => [encodeStr(k), v]),
-  ]);
-}
-
-function encodeArray(items: Uint8Array[]): Uint8Array {
-  return concat([new Uint8Array([0x90 + items.length]), ...items]);
-}
-
-function encodeManifest(node: {
-  t: 1 | 2 | 3;
-  l: Array<{
-    h: string;
-    m?: Record<string, string | number>;
-    n?: string;
-    s: number;
-    t: 0 | 1 | 2 | 3;
-  }>;
-}): Uint8Array {
-  const links = node.l.map((link) => {
-    const fields: [string, Uint8Array][] = [[
-      "h",
-      encodeBin(hexToBytes(link.h)),
-    ]];
-    if (link.m) {
-      const metaEntries = Object.keys(link.m)
-        .sort()
-        .map((k): [string, Uint8Array] => {
-          const val = link.m![k];
-          return [
-            k,
-            typeof val === "string" ? encodeStr(val) : encodeUint(val),
-          ];
-        });
-      fields.push(["m", encodeMap(metaEntries)]);
-    }
-    if (link.n !== undefined) fields.push(["n", encodeStr(link.n)]);
-    fields.push(["s", encodeUint(link.s)]);
-    fields.push(["t", encodeUint(link.t)]);
-    return encodeMap(fields);
-  });
-  return encodeMap([
-    ["l", encodeArray(links)],
-    ["t", encodeUint(node.t)],
-  ]);
-}
+import {
+  concat,
+  encodeManifest,
+  HashtreeFixture,
+  hexToBytes,
+  sha256Hex,
+} from "../testing/hashtree.ts";
 
 Deno.test("decodeHashtreeManifest matches published hashtree-spec vectors", async () => {
   const emptyBytes = hexToBytes("82a16c90a17402");
@@ -162,13 +71,51 @@ Deno.test("decodeHashtreeManifest matches published hashtree-spec vectors", asyn
   assertEquals(fanout.l[1].m?.last, "c.txt");
 });
 
-Deno.test("decodeHashtreeManifest rejects encrypted links, trailing bytes, and invalid entries", () => {
-  // Published mixed-suite-directory vector contains `k` fields and must be rejected.
-  const encryptedDir = hexToBytes(
+Deno.test("decodeHashtreeManifest reads plain, encrypted and legacy links", () => {
+  // Published mixed-suite-directory vector
+  const mixedDir = hexToBytes(
     "82a16c9485a168c42070b977414934faa6270f323f117d05dbcc412e9d7ba2354b4d0f88f60aad2461a16bc421012cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824a16ea363686ba17305a1740085a168c42070b977414934faa6270f323f117d05dbcc412e9d7ba2354b4d0f88f60aad2461a16bc4202cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824a16ea66c6567616379a17305a1740084a168c4202cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824a16ea5706c61696ea17305a1740085a168c420819b3a52aa2550b762399299892a6b613b7071c57d95787a1915310afd50fc7ba16bc421020202020202020202020202020202020202020202020202020202020202020202a16ea3726e64a17305a17400a17402",
   );
-  assertThrows(() => decodeHashtreeManifest(encryptedDir), Error, "Encrypted");
+  const chkKey =
+    "012cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+  assertEquals(
+    decodeHashtreeManifest(mixedDir).l.map((link) => [link.n, link.k]),
+    [
+      ["chk", chkKey],
+      ["legacy", chkKey],
+      ["plain", undefined],
+      ["rnd", "02".repeat(33)],
+    ],
+  );
 
+  const unknownSuite = encodeManifest({
+    t: 2,
+    l: [{ h: "11".repeat(32), k: "03".repeat(33), n: "a", s: 1, t: 0 }],
+  });
+  assertThrows(() => decodeHashtreeManifest(unknownSuite), Error, "suite");
+});
+
+Deno.test("decryptHashtreeBlob matches published hashtree-spec vectors", async () => {
+  const hello = new TextEncoder().encode("hello");
+  const chk = hexToBytes("c65308d9c8649ff1c59820d0b3a030db34ad00f92d");
+  const chkKey =
+    "012cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+  assertEquals(await decryptHashtreeBlob(chk, chkKey), hello);
+
+  const rnd = hexToBytes(
+    "000102030405060708090a0b216d8e96be582844fc3a4e2a23eecfbe1a29cd5b6b",
+  );
+  assertEquals(await decryptHashtreeBlob(rnd, "02".repeat(33)), hello);
+
+  await assertRejects(() => decryptHashtreeBlob(chk, `01${"00".repeat(32)}`));
+  await assertRejects(() => decryptHashtreeBlob(rnd, `02${"00".repeat(32)}`));
+  await assertRejects(() =>
+    decryptHashtreeBlob(rnd.slice(0, 20), "02".repeat(33))
+  );
+  await assertRejects(() => decryptHashtreeBlob(chk, chkKey.slice(2)));
+});
+
+Deno.test("decodeHashtreeManifest rejects trailing bytes and invalid entries", () => {
   const withTrailing = concat([
     hexToBytes("82a16c90a17402"),
     new Uint8Array([0x00]),
@@ -280,51 +227,66 @@ Deno.test("resolveHashtreePath walks nested dirs, fanout nodes, index.html and 4
     ],
   }));
 
-  assertEquals(await resolveHashtreePath(rootHash, "/", fetchBlob), {
-    status: "found",
-    match: {
-      path: "/index.html",
-      sha256: indexHash,
-      linkType: HASHTREE_LINK_BLOB,
-      size: 13,
-      is404: false,
+  assertEquals(
+    await resolveHashtreePath({ sha256: rootHash }, "/", fetchBlob),
+    {
+      status: "found",
+      match: {
+        path: "/index.html",
+        sha256: indexHash,
+        linkType: HASHTREE_LINK_BLOB,
+        size: 13,
+        is404: false,
+      },
     },
-  });
+  );
 
-  assertEquals(await resolveHashtreePath(rootHash, "/docs", fetchBlob), {
-    status: "found",
-    match: {
-      path: "/docs/index.html",
-      sha256: docsIndexHash,
-      linkType: HASHTREE_LINK_BLOB,
-      size: 13,
-      is404: false,
+  assertEquals(
+    await resolveHashtreePath({ sha256: rootHash }, "/docs", fetchBlob),
+    {
+      status: "found",
+      match: {
+        path: "/docs/index.html",
+        sha256: docsIndexHash,
+        linkType: HASHTREE_LINK_BLOB,
+        size: 13,
+        is404: false,
+      },
     },
-  });
+  );
 
-  assertEquals(await resolveHashtreePath(rootHash, "/big.txt", fetchBlob), {
-    status: "found",
-    match: {
-      path: "/big.txt",
-      sha256: bigFileHash,
-      linkType: HASHTREE_LINK_FILE,
-      size: 11,
-      is404: false,
+  assertEquals(
+    await resolveHashtreePath({ sha256: rootHash }, "/big.txt", fetchBlob),
+    {
+      status: "found",
+      match: {
+        path: "/big.txt",
+        sha256: bigFileHash,
+        linkType: HASHTREE_LINK_FILE,
+        size: 11,
+        is404: false,
+      },
     },
-  });
+  );
 
-  assertEquals(await resolveHashtreePath(rootHash, "/nope.html", fetchBlob), {
-    status: "found",
-    match: {
-      path: "/404.html",
-      sha256: notFoundHash,
-      linkType: HASHTREE_LINK_BLOB,
-      size: 16,
-      is404: true,
+  assertEquals(
+    await resolveHashtreePath({ sha256: rootHash }, "/nope.html", fetchBlob),
+    {
+      status: "found",
+      match: {
+        path: "/404.html",
+        sha256: notFoundHash,
+        linkType: HASHTREE_LINK_BLOB,
+        size: 16,
+        is404: true,
+      },
     },
-  });
+  );
 
-  const plan = await collectHashtreeFileChunks(bigFileHash, fetchBlob);
+  const plan = await collectHashtreeFileChunks(
+    { sha256: bigFileHash },
+    fetchBlob,
+  );
   assertEquals(plan, {
     status: "ok",
     totalSize: 11,
@@ -333,6 +295,117 @@ Deno.test("resolveHashtreePath walks nested dirs, fanout nodes, index.html and 4
       { sha256: chunk1, size: 5 },
     ],
   });
+});
+
+for (const suite of ["chk", "rnd"] as const) {
+  Deno.test(`resolveHashtreePath reads a ${suite} encrypted tree with its root key`, async () => {
+    const tree = new HashtreeFixture();
+    const text = (value: string) => new TextEncoder().encode(value);
+    const chunk0 = await tree.put(text("hello "), suite);
+    const chunk1 = await tree.put(text("world"), suite);
+    const big = await tree.put(
+      encodeManifest({
+        t: 1,
+        l: [{ ...chunk0, s: 6, t: 0 }, { ...chunk1, s: 5, t: 0 }],
+      }),
+      suite,
+    );
+    const page = await tree.put(text("<p>post</p>"), suite);
+    const blog = await tree.put(
+      encodeManifest({ t: 2, l: [{ ...page, n: "index.html", s: 11, t: 0 }] }),
+      suite,
+    );
+    // A public branch may sit inside an encrypted tree
+    const open = await tree.put(text("open"));
+    const root = await tree.put(
+      encodeManifest({
+        t: 2,
+        l: [
+          { ...big, n: "big.txt", s: 11, t: 1 },
+          { ...blog, n: "blog", s: 11, t: 2 },
+          { ...open, n: "open.txt", s: 4, t: 0 },
+        ],
+      }),
+      suite,
+    );
+    const ref = { sha256: root.h, key: root.k };
+
+    assertEquals(await resolveHashtreePath(ref, "/blog/", tree.fetch), {
+      status: "found",
+      match: {
+        sha256: page.h,
+        key: page.k,
+        path: "/blog/index.html",
+        linkType: HASHTREE_LINK_BLOB,
+        size: 11,
+        is404: false,
+      },
+    });
+    assertEquals(await resolveHashtreePath(ref, "/open.txt", tree.fetch), {
+      status: "found",
+      match: {
+        sha256: open.h,
+        path: "/open.txt",
+        linkType: HASHTREE_LINK_BLOB,
+        size: 4,
+        is404: false,
+      },
+    });
+    assertEquals(
+      await collectHashtreeFileChunks(
+        { sha256: big.h, key: big.k },
+        tree.fetch,
+      ),
+      {
+        status: "ok",
+        totalSize: 11,
+        chunks: [
+          { sha256: chunk0.h, key: chunk0.k, size: 6 },
+          { sha256: chunk1.h, key: chunk1.k, size: 5 },
+        ],
+      },
+    );
+
+    // Without the key, or with the wrong one, the site can't be read
+    for (const key of [undefined, page.k]) {
+      const { status } = await resolveHashtreePath(
+        { sha256: root.h, key },
+        "/open.txt",
+        tree.fetch,
+      );
+      assertEquals(status, "invalid");
+    }
+  });
+}
+
+Deno.test("resolveHashtreePath decodes each segment after splitting the path", async () => {
+  const tree = new HashtreeFixture();
+  const file = await tree.put(new TextEncoder().encode("x"));
+  const dir = await tree.put(encodeManifest({
+    t: 2,
+    l: [{ ...file, n: "index.html", s: 1, t: 0 }],
+  }));
+  const root = await tree.put(encodeManifest({
+    t: 2,
+    l: [
+      { ...file, n: "a b.txt", s: 1, t: 0 },
+      { ...dir, n: "v1.2", s: 1, t: 2 },
+    ],
+  }));
+  const resolve = async (path: string) => {
+    const result = await resolveHashtreePath(
+      { sha256: root.h },
+      path,
+      tree.fetch,
+    );
+    return result.status === "found" ? result.match.path : result.status;
+  };
+  assertEquals(await resolve("/a%20b.txt"), "/a b.txt");
+  assertEquals(await resolve("/v1.2/"), "/v1.2/index.html");
+  // An encoded slash is part of a name, not a separator
+  assertEquals(await resolve("/v1.2%2Findex.html"), "not-found");
+  assertEquals(await resolve("/a%20b.txt/"), "not-found");
+  assertEquals(await resolve("/%E0%A4%A"), "not-found");
 });
 
 Deno.test("parseSingleByteRange and selectChunkSlices slice across chunk boundaries", () => {

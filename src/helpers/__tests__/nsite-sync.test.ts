@@ -161,7 +161,8 @@ Deno.test("deletions retain the nsite scope and remove matching manifests", asyn
     assertEquals(f.eventStore.hasEvent(unrelated.id), false);
     assert(f.requests.some(({ filter }) =>
       filter.kinds?.[0] === 5 &&
-      JSON.stringify(filter["#k"]) === '["15128","35128","5128"]'
+      JSON.stringify(filter["#k"]) ===
+        '["15128","35128","5128","15138","35138","5138"]'
     ));
   } finally {
     f.eventStore.dispose();

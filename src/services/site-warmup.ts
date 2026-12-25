@@ -12,6 +12,7 @@ import {
 import {
   getManifestHashtreeRoot,
   getManifestServers,
+  isHashtreeManifest,
   resolveManifestPath,
 } from "../helpers/site-manifest.ts";
 import {
@@ -83,11 +84,12 @@ export function isSiteFileReady(
 ): boolean {
   const manifest = getCachedManifest(site);
   if (!manifest) return false;
+  if (isHashtreeManifest(manifest)) {
+    const root = getManifestHashtreeRoot(manifest);
+    return !root || verifiedBlobCache.has(root.sha256);
+  }
   const match = resolveManifestPath(manifest, pathname);
-  if (match) return verifiedBlobCache.has(match.sha256);
-  const hashtreeRoot = getManifestHashtreeRoot(manifest);
-  if (hashtreeRoot) return verifiedBlobCache.has(hashtreeRoot);
-  return true;
+  return !match || verifiedBlobCache.has(match.sha256);
 }
 
 /** Returns the running or recently finished warm-up for this path */
@@ -117,11 +119,9 @@ export function warmSiteFile(
     const manifest = await getManifest(site, 10_000);
     if (!manifest) return "no-manifest";
 
-    const match = resolveManifestPath(manifest, pathname);
     const hashtreeRoot = getManifestHashtreeRoot(manifest);
-    if (match && (!match.is404 || !hashtreeRoot)) {
-      if (verifiedBlobCache.has(match.sha256)) return "ready";
-    } else if (!hashtreeRoot) {
+    const match = resolveManifestPath(manifest, pathname);
+    if (!hashtreeRoot && (!match || verifiedBlobCache.has(match.sha256))) {
       return "ready";
     }
 
@@ -132,7 +132,7 @@ export function warmSiteFile(
     setStage("blob");
     try {
       let targetHash = match?.sha256;
-      if ((!match || match.is404) && hashtreeRoot) {
+      if (hashtreeRoot) {
         const resolved = await resolveHashtreePath(
           hashtreeRoot,
           pathname,
@@ -148,7 +148,7 @@ export function warmSiteFile(
         if (resolved.status !== "found") return "ready";
         if (resolved.match.linkType === HASHTREE_LINK_FILE) {
           const plan = await collectHashtreeFileChunks(
-            resolved.match.sha256,
+            resolved.match,
             (sha256, maxBytes) =>
               readVerifiedBlobBytes(sha256, servers, {
                 pubkey: manifest.pubkey,

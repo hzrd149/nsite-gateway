@@ -10,14 +10,32 @@ export const MAX_HASHTREE_DEPTH = 32;
 export const MAX_HASHTREE_MANIFEST_BYTES = 1024 * 1024;
 export const MAX_HASHTREE_MANIFESTS = 256;
 export const MAX_HASHTREE_CHUNKS = 4096;
+/**
+ * Largest encrypted file or chunk served. AES-GCM needs the whole ciphertext
+ * in memory; hashtree-spec writers split files into 2 MiB chunks.
+ */
+export const MAX_HASHTREE_ENCRYPTED_BYTES = 8 * 1024 * 1024;
+
+const GCM_NONCE_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+/** Largest size difference between an object and its ciphertext (`rnd-v1`) */
+const MAX_ENCRYPTION_OVERHEAD = GCM_NONCE_BYTES + GCM_TAG_BYTES;
 
 export type HashtreeLinkType = 0 | 1 | 2 | 3;
 export type HashtreeNodeType = 1 | 2 | 3;
 
 export type HashtreeMetadata = Record<string, unknown>;
 
+/** A stored object: the hash of its stored bytes, and its key when encrypted */
+export type HashtreeRef = {
+  sha256: string;
+  /** Suite-prefixed key as 66 lowercase hex characters */
+  key?: string;
+};
+
 export type HashtreeLink = {
   h: string;
+  k?: string;
   m?: HashtreeMetadata;
   n?: string;
   s: number;
@@ -29,9 +47,8 @@ export type HashtreeManifest = {
   t: HashtreeNodeType;
 };
 
-export type HashtreePathMatch = {
+export type HashtreePathMatch = HashtreeRef & {
   path: string;
-  sha256: string;
   linkType: 0 | 1;
   size: number;
   is404: boolean;
@@ -43,8 +60,8 @@ export type HashtreePathResolution =
   | { status: "unavailable" }
   | { status: "invalid"; reason: string };
 
-export type HashtreeFileChunk = {
-  sha256: string;
+export type HashtreeFileChunk = HashtreeRef & {
+  /** Plaintext size */
   size: number;
 };
 
@@ -69,6 +86,85 @@ function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.length; i++) out += HEX[bytes[i]];
   return out;
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/** True for a `chk-v1` or `rnd-v1` key encoded as lowercase hex */
+export function isHashtreeKey(value: unknown): value is string {
+  return typeof value === "string" && /^0[12][0-9a-f]{64}$/.test(value);
+}
+
+async function decryptAesGcm(
+  rawKey: Uint8Array<ArrayBuffer>,
+  nonce: Uint8Array<ArrayBuffer>,
+  ciphertext: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, [
+    "decrypt",
+  ]);
+  return new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce },
+      key,
+      ciphertext,
+    ),
+  );
+}
+
+/**
+ * Decrypts a stored object whose SHA-256 was already verified, per
+ * https://github.com/mmalmi/hashtree-spec/blob/main/specs/chk-encryption.md.
+ * Throws when the key does not match the object.
+ */
+export async function decryptHashtreeBlob(
+  stored: Uint8Array,
+  key: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!isHashtreeKey(key)) throw new Error("Invalid Hashtree key");
+  const bytes = stored as Uint8Array<ArrayBuffer>;
+  const rawKey = hexToBytes(key.slice(2));
+
+  if (key.startsWith("02")) {
+    if (bytes.length < MAX_ENCRYPTION_OVERHEAD) {
+      throw new Error("Encrypted object is too short");
+    }
+    return await decryptAesGcm(
+      rawKey,
+      bytes.subarray(0, GCM_NONCE_BYTES),
+      bytes.subarray(GCM_NONCE_BYTES),
+    );
+  }
+
+  const material = await crypto.subtle.importKey("raw", rawKey, "HKDF", false, [
+    "deriveBits",
+  ]);
+  const aesKey = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: utf8Encoder.encode("hashtree-chk"),
+      info: utf8Encoder.encode("encryption-key"),
+    },
+    material,
+    256,
+  );
+  const plaintext = await decryptAesGcm(
+    new Uint8Array(aesKey),
+    new Uint8Array(GCM_NONCE_BYTES),
+    bytes,
+  );
+  const digest = await crypto.subtle.digest("SHA-256", plaintext);
+  if (bytesToHex(new Uint8Array(digest)) !== key.slice(2)) {
+    throw new Error("Decrypted object does not match its key");
+  }
+  return plaintext;
 }
 
 export function compareUtf8(a: string, b: string): number {
@@ -308,10 +404,19 @@ function asPositiveInt(value: unknown, label: string): number {
   throw new Error(`${label} must be a positive integer`);
 }
 
+function decodeLinkKey(value: unknown): string {
+  if (value instanceof Uint8Array) {
+    const hex = bytesToHex(value);
+    // Legacy trees store the bare 32-byte CHK key
+    const key = value.length === 32 ? `01${hex}` : hex;
+    if (isHashtreeKey(key)) return key;
+  }
+  throw new Error("Link key must use a known encryption suite");
+}
+
 /**
- * Decodes and validates an unencrypted Hashtree manifest (`t = 1`, `2`, or `3`)
- * per https://github.com/mmalmi/hashtree-spec. Encrypted links (`k`) are
- * rejected because NIP-5A gateways only serve public plaintext assets.
+ * Decodes and validates a decrypted Hashtree manifest (`t = 1`, `2`, or `3`)
+ * per https://github.com/mmalmi/hashtree-spec.
  */
 export function decodeHashtreeManifest(bytes: Uint8Array): HashtreeManifest {
   if (bytes.length > MAX_HASHTREE_MANIFEST_BYTES) {
@@ -351,12 +456,7 @@ export function decodeHashtreeManifest(bytes: Uint8Array): HashtreeManifest {
   const links: HashtreeLink[] = rawLinks.map((entry) => {
     if (!(entry instanceof Map)) throw new Error("Manifest link must be a map");
     for (const key of entry.keys()) {
-      if (key === "k") {
-        throw new Error("Encrypted links are not permitted in NIP-5A sites");
-      }
-      if (
-        key !== "h" && key !== "m" && key !== "n" && key !== "s" && key !== "t"
-      ) {
+      if (!["h", "k", "m", "n", "s", "t"].includes(key)) {
         throw new Error(`Unknown link field: ${key}`);
       }
     }
@@ -380,6 +480,8 @@ export function decodeHashtreeManifest(bytes: Uint8Array): HashtreeManifest {
       s: asSafeUnsignedSize(entry.get("s")),
       t: rawType,
     };
+
+    if (entry.has("k")) link.k = decodeLinkKey(entry.get("k"));
 
     if (entry.has("m")) {
       const rawMeta = entry.get("m");
@@ -439,12 +541,47 @@ export function decodeHashtreeManifest(bytes: Uint8Array): HashtreeManifest {
 class TraversalInvalidError extends Error {}
 class TraversalUnavailableError extends Error {}
 
+function linkRef(link: HashtreeLink): HashtreeRef {
+  return link.k ? { sha256: link.h, key: link.k } : { sha256: link.h };
+}
+
+/** Fetches, decrypts and decodes one manifest, or throws a traversal error */
+async function loadManifest(
+  ref: HashtreeRef,
+  fetchVerifiedBlobBytes: FetchVerifiedBlobBytes,
+  maxBytes: number,
+): Promise<HashtreeManifest> {
+  const stored = await fetchVerifiedBlobBytes(
+    ref.sha256,
+    maxBytes + (ref.key ? MAX_ENCRYPTION_OVERHEAD : 0),
+  );
+  if (!stored) throw new TraversalUnavailableError();
+  try {
+    return decodeHashtreeManifest(
+      ref.key ? await decryptHashtreeBlob(stored, ref.key) : stored,
+    );
+  } catch (error) {
+    throw new TraversalInvalidError(
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/** Splits a URL path first, then percent-decodes each segment on its own */
+function decodePathSegments(path: string): string[] | undefined {
+  try {
+    return path.split("/").filter((s) => s.length > 0).map(decodeURIComponent);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Resolves an HTTP request path against an unencrypted Hashtree directory root,
- * applying NIP-5A's `index.html` and `/404.html` fallback rules.
+ * Resolves an HTTP request path against a Hashtree directory root, applying
+ * NIP-5A's `index.html` and `/404.html` fallback rules.
  */
 export async function resolveHashtreePath(
-  rootHash: string,
+  root: HashtreeRef,
   requestPath: string,
   fetchVerifiedBlobBytes: FetchVerifiedBlobBytes,
   options: {
@@ -453,7 +590,7 @@ export async function resolveHashtreePath(
     maxManifests?: number;
   } = {},
 ): Promise<HashtreePathResolution> {
-  if (!isBlobHash(rootHash)) {
+  if (!isBlobHash(root.sha256)) {
     return { status: "invalid", reason: "Invalid Hashtree root hash" };
   }
 
@@ -464,42 +601,38 @@ export async function resolveHashtreePath(
   const decodedCache = new Map<string, HashtreeManifest>();
   let manifestsLoaded = 0;
 
-  async function loadDirNode(hash: string): Promise<HashtreeManifest> {
-    const cached = decodedCache.get(hash);
+  async function loadDirNode(ref: HashtreeRef): Promise<HashtreeManifest> {
+    const cacheKey = `${ref.sha256}:${ref.key ?? ""}`;
+    const cached = decodedCache.get(cacheKey);
     if (cached) return cached;
     if (++manifestsLoaded > maxManifests) {
       throw new TraversalInvalidError(
         "Hashtree manifest traversal limit exceeded",
       );
     }
-    const bytes = await fetchVerifiedBlobBytes(hash, maxManifestBytes);
-    if (!bytes) throw new TraversalUnavailableError();
-    let node: HashtreeManifest;
-    try {
-      node = decodeHashtreeManifest(bytes);
-    } catch (error) {
-      throw new TraversalInvalidError(
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    const node = await loadManifest(
+      ref,
+      fetchVerifiedBlobBytes,
+      maxManifestBytes,
+    );
     if (node.t !== HASHTREE_LINK_DIR && node.t !== HASHTREE_LINK_FANOUT) {
       throw new TraversalInvalidError(
         `Expected directory manifest, got type ${node.t}`,
       );
     }
-    decodedCache.set(hash, node);
+    decodedCache.set(cacheKey, node);
     return node;
   }
 
   async function lookupInDir(
-    hash: string,
+    ref: HashtreeRef,
     segment: string,
     depth: number,
   ): Promise<HashtreeLink | undefined> {
     if (depth > maxDepth) {
       throw new TraversalInvalidError("Hashtree directory depth exceeded");
     }
-    const node = await loadDirNode(hash);
+    const node = await loadDirNode(ref);
     if (node.t === HASHTREE_LINK_DIR) {
       return node.l.find((link) => link.n === segment);
     }
@@ -507,18 +640,16 @@ export async function resolveHashtreePath(
       const first = child.m!.first as string;
       const last = child.m!.last as string;
       if (compareUtf8(segment, first) >= 0 && compareUtf8(segment, last) <= 0) {
-        return await lookupInDir(child.h, segment, depth + 1);
+        return await lookupInDir(linkRef(child), segment, depth + 1);
       }
     }
     return undefined;
   }
 
   async function resolveExactFile(
-    normalizedPath: string,
+    segments: string[],
   ): Promise<HashtreeLink | undefined> {
-    const segments = normalizedPath.split("/").filter((s) => s.length > 0);
-    if (segments.length === 0) return undefined;
-    let currentHash = rootHash;
+    let current = root;
     let currentLink: HashtreeLink | undefined;
     for (let i = 0; i < segments.length; i++) {
       const segment = segments[i];
@@ -527,7 +658,7 @@ export async function resolveHashtreePath(
       ) {
         return undefined;
       }
-      currentLink = await lookupInDir(currentHash, segment, i);
+      currentLink = await lookupInDir(current, segment, i);
       if (!currentLink) return undefined;
       if (i < segments.length - 1) {
         if (
@@ -536,7 +667,7 @@ export async function resolveHashtreePath(
         ) {
           return undefined;
         }
-        currentHash = currentLink.h;
+        current = linkRef(currentLink);
       }
     }
     if (
@@ -549,55 +680,41 @@ export async function resolveHashtreePath(
     return currentLink;
   }
 
+  const found = (
+    segments: string[],
+    link: HashtreeLink,
+    is404: boolean,
+  ): HashtreePathResolution => ({
+    status: "found",
+    match: {
+      ...linkRef(link),
+      path: `/${segments.join("/")}`,
+      linkType: link.t as 0 | 1,
+      size: link.s,
+      is404,
+    },
+  });
+
   try {
     // Always verify the root directory manifest is reachable and valid first.
-    await loadDirNode(rootHash);
+    await loadDirNode(root);
     const normalized = join("/", requestPath);
-
-    const exact = await resolveExactFile(normalized);
-    if (exact) {
-      return {
-        status: "found",
-        match: {
-          path: normalized,
-          sha256: exact.h,
-          linkType: exact.t as 0 | 1,
-          size: exact.s,
-          is404: false,
-        },
-      };
-    }
-
-    if (extname(normalized) === "") {
-      const indexPath = join(normalized, "index.html");
-      const index = await resolveExactFile(indexPath);
-      if (index) {
-        return {
-          status: "found",
-          match: {
-            path: indexPath,
-            sha256: index.h,
-            linkType: index.t as 0 | 1,
-            size: index.s,
-            is404: false,
-          },
-        };
+    const segments = decodePathSegments(normalized);
+    if (segments) {
+      const isDirectoryPath = normalized.endsWith("/");
+      const candidates: string[][] = [];
+      if (!isDirectoryPath) candidates.push(segments);
+      if (isDirectoryPath || extname(normalized) === "") {
+        candidates.push([...segments, "index.html"]);
+      }
+      for (const candidate of candidates) {
+        const link = await resolveExactFile(candidate);
+        if (link) return found(candidate, link, false);
       }
     }
 
-    const notFound = await resolveExactFile("/404.html");
-    if (notFound) {
-      return {
-        status: "found",
-        match: {
-          path: "/404.html",
-          sha256: notFound.h,
-          linkType: notFound.t as 0 | 1,
-          size: notFound.s,
-          is404: true,
-        },
-      };
-    }
+    const notFound = await resolveExactFile(["404.html"]);
+    if (notFound) return found(["404.html"], notFound, true);
 
     return { status: "not-found" };
   } catch (error) {
@@ -616,7 +733,7 @@ export async function resolveHashtreePath(
  * chunks and verifies total plaintext byte length.
  */
 export async function collectHashtreeFileChunks(
-  fileHash: string,
+  file: HashtreeRef,
   fetchVerifiedBlobBytes: FetchVerifiedBlobBytes,
   options: {
     maxDepth?: number;
@@ -625,7 +742,7 @@ export async function collectHashtreeFileChunks(
     maxChunks?: number;
   } = {},
 ): Promise<HashtreeChunkPlan> {
-  if (!isBlobHash(fileHash)) {
+  if (!isBlobHash(file.sha256)) {
     return { status: "invalid", reason: "Invalid file manifest hash" };
   }
   const maxDepth = options.maxDepth ?? MAX_HASHTREE_DEPTH;
@@ -638,7 +755,7 @@ export async function collectHashtreeFileChunks(
   let manifestsLoaded = 0;
   let totalSize = 0;
 
-  async function walk(hash: string, depth: number): Promise<void> {
+  async function walk(ref: HashtreeRef, depth: number): Promise<void> {
     if (depth > maxDepth) {
       throw new TraversalInvalidError("Hashtree file manifest depth exceeded");
     }
@@ -647,16 +764,11 @@ export async function collectHashtreeFileChunks(
         "Hashtree manifest traversal limit exceeded",
       );
     }
-    const bytes = await fetchVerifiedBlobBytes(hash, maxManifestBytes);
-    if (!bytes) throw new TraversalUnavailableError();
-    let node: HashtreeManifest;
-    try {
-      node = decodeHashtreeManifest(bytes);
-    } catch (error) {
-      throw new TraversalInvalidError(
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    const node = await loadManifest(
+      ref,
+      fetchVerifiedBlobBytes,
+      maxManifestBytes,
+    );
     if (node.t !== HASHTREE_LINK_FILE) {
       throw new TraversalInvalidError(
         `Expected file manifest, got type ${node.t}`,
@@ -667,16 +779,16 @@ export async function collectHashtreeFileChunks(
         if (chunks.length >= maxChunks) {
           throw new TraversalInvalidError("Hashtree file chunk limit exceeded");
         }
-        chunks.push({ sha256: child.h, size: child.s });
+        chunks.push({ ...linkRef(child), size: child.s });
         totalSize += child.s;
       } else if (child.t === HASHTREE_LINK_FILE) {
-        await walk(child.h, depth + 1);
+        await walk(linkRef(child), depth + 1);
       }
     }
   }
 
   try {
-    await walk(fileHash, 0);
+    await walk(file, 0);
     return { status: "ok", chunks, totalSize };
   } catch (error) {
     if (error instanceof TraversalUnavailableError) {
@@ -733,8 +845,7 @@ export function parseSingleByteRange(
   return { start, end };
 }
 
-export type ChunkSlice = {
-  sha256: string;
+export type ChunkSlice = HashtreeRef & {
   chunkSize: number;
   sliceStart: number;
   sliceEnd: number;
@@ -753,6 +864,7 @@ export function selectChunkSlices(
     if (chunk.size > 0 && chunkEnd >= start && offset <= end) {
       slices.push({
         sha256: chunk.sha256,
+        ...(chunk.key ? { key: chunk.key } : {}),
         chunkSize: chunk.size,
         sliceStart: Math.max(0, start - offset),
         sliceEnd: Math.min(chunk.size - 1, end - offset),

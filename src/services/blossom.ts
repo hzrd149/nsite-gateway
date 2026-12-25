@@ -2,7 +2,9 @@ import { BLOB_CACHE_OPTIONS } from "../env.ts";
 import { isBlobHash, parseBlossomURL } from "../helpers/blossom.ts";
 import logger from "../helpers/debug.ts";
 import {
+  decryptHashtreeBlob,
   type HashtreeFileChunk,
+  MAX_HASHTREE_ENCRYPTED_BYTES,
   parseSingleByteRange,
   selectChunkSlices,
 } from "../helpers/hashtree.ts";
@@ -289,9 +291,14 @@ export async function readVerifiedBlobBytes(
   return bytes;
 }
 
+/** An object that matches its hash but not what the Hashtree says about it */
+export class InvalidHashtreeObjectError extends Error {}
+
 /**
- * Streams a chunked Hashtree file (`t = 1`) from verified Blossom chunks,
- * supporting HEAD, ETag revalidation, and single byte ranges.
+ * Streams a Hashtree file from verified Blossom chunks, decrypting encrypted
+ * ones, with support for HEAD, ETag revalidation, and single byte ranges.
+ * Rejects with InvalidHashtreeObjectError when the first chunk needed can't be
+ * decrypted or has the wrong size.
  */
 export async function streamChunkedFile(
   fileHash: string,
@@ -356,9 +363,43 @@ export async function streamChunkedFile(
     return new Response(null, { status, headers: baseHeaders });
   }
 
+  /** Decrypts a whole chunk, since AES-GCM can't authenticate part of one */
+  async function openEncryptedSlice(
+    slice: typeof slices[number],
+    key: string,
+  ): Promise<Response | undefined> {
+    const stored = await readVerifiedBlobBytes(slice.sha256, servers, {
+      pubkey: init.pubkey,
+      blossomProxy: init.blossomProxy,
+      signal: init.signal,
+      observation: init.observation,
+      maxBytes: MAX_HASHTREE_ENCRYPTED_BYTES,
+      onSource: init.onSource,
+    });
+    if (!stored) return undefined;
+    let plaintext: Uint8Array<ArrayBuffer>;
+    try {
+      plaintext = await decryptHashtreeBlob(stored, key);
+    } catch (error) {
+      throw new InvalidHashtreeObjectError(
+        `Could not decrypt ${slice.sha256}`,
+        { cause: error },
+      );
+    }
+    if (plaintext.length !== slice.chunkSize) {
+      throw new InvalidHashtreeObjectError(
+        `${slice.sha256} does not match its link size`,
+      );
+    }
+    return new Response(
+      plaintext.subarray(slice.sliceStart, slice.sliceEnd + 1),
+    );
+  }
+
   async function openSlice(
     slice: typeof slices[number],
   ): Promise<Response | undefined> {
+    if (slice.key) return await openEncryptedSlice(slice, slice.key);
     const expectedLength = slice.sliceEnd - slice.sliceStart + 1;
     const headers = new Headers();
     if (slice.sliceStart > 0 || slice.sliceEnd < slice.chunkSize - 1) {

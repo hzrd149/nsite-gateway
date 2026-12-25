@@ -15,11 +15,7 @@ import {
   readDirectorySites,
   replaceDirectorySites,
 } from "../helpers/stats-store.ts";
-import {
-  MANIFEST_SNAPSHOT_KIND,
-  NAMED_SITE_MANIFEST_KIND,
-  ROOT_SITE_MANIFEST_KIND,
-} from "../helpers/site-manifest.ts";
+import { SITE_MANIFEST_KINDS } from "../helpers/site-manifest.ts";
 import { getDailyHits } from "./analytics.ts";
 import { getCurationMutedPubkeys } from "./curation.ts";
 import {
@@ -84,13 +80,7 @@ function readProfiles(pubkeys: Iterable<string>) {
  */
 function loadSites(): IndexedSite[] {
   let sites = buildIndexedSites(
-    eventStore.getTimeline({
-      kinds: [
-        ROOT_SITE_MANIFEST_KIND,
-        NAMED_SITE_MANIFEST_KIND,
-        MANIFEST_SNAPSHOT_KIND,
-      ],
-    }),
+    eventStore.getTimeline({ kinds: SITE_MANIFEST_KINDS }),
   );
   try {
     if (!hasRelaySyncedThisProcess()) {

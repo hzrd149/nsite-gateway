@@ -30,6 +30,11 @@ Deno.test("parseSiteAddress accepts naddr and nevent", () => {
     identifier: "blog",
     kind: 35128,
   });
+  // Hashtree manifests share the address of the flat kind
+  assertEquals(
+    parseSiteAddress(naddrEncode({ pubkey, identifier: "blog", kind: 35138 })),
+    parseSiteAddress(naddr),
+  );
   assertEquals(parseSiteAddress(neventEncode({ id }))?.type, "snapshot");
 });
 

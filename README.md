@@ -9,7 +9,10 @@ relays, and serves SHA-256-verified files from
 ## How it works
 
 1. Resolve the request hostname to a root site (`15128`), named site (`35128`),
-   or immutable snapshot (`5128`), including custom domains via CNAME.
+   or immutable snapshot (`5128`), including custom domains via CNAME. Sites
+   whose files are listed in a
+   [Hashtree directory](https://github.com/mmalmi/hashtree-spec) use `15138`,
+   `35138` and `5138`.
 2. Load the site's manifest through the publisher's outbox relays and configured
    supplemental relays, using Applesauce's in-memory event store.
 3. Fetch missing blobs from Blossom, verify the complete content against the

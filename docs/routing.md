@@ -8,18 +8,29 @@
 The gateway resolves incoming site hostnames in this order:
 
 1. **npub subdomain** — `npub1abc....nsite.example.com`: a valid bech32 `npub`
-   in the leftmost label identifies the author's root site (kind `15128`).
+   in the leftmost label identifies the author's root site (kind `15128` or
+   `15138`).
 2. **Snapshot label** — `v<50-char-base36-event-id>.nsite.example.com`: a `v`
    followed by a 50-character base36 event ID selects an exact snapshot (kind
-   `5128`).
+   `5128` or `5138`).
 3. **Named site label** — `<base36pubkey><identifier>.nsite.example.com`: a
    50-character base36 public key followed by a 1–13 character site identifier
-   selects a named site (kind `35128`).
+   selects a named site (kind `35128` or `35138`).
 4. **CNAME resolution** — other hostnames resolve through CNAME records,
    enabling custom domains such as `myblog.com → npub1abc....nsite.example.com`.
 
 Known gateway root hosts, including localhost and `PUBLIC_DOMAIN`, route
 directly to the gateway pages rather than resolving a site.
+
+A site can have a flat manifest (`15128`, `35128`) that lists its files, a
+Hashtree manifest (`15138`, `35138`) that points to a
+[Hashtree](https://github.com/mmalmi/hashtree-spec) directory on Blossom, or
+both. The gateway looks up both and serves the one published last.
+
+Hashtree files can be encrypted. The gateway decrypts them with the keys
+published in the manifest and directory, and never sends keys to Blossom
+servers. Encrypted files or chunks larger than 8 MiB are not served; Hashtree
+publishers split files into 2 MiB chunks.
 
 ## Gateway pages
 
@@ -48,8 +59,9 @@ or nsite URLs redirect to site subdomains. NIP-05 names are not supported.
 
 Status pages show the manifest, relays it was seen on, Blossom servers, the last
 served result per path (including bad-source marks), requested paths missing
-from the manifest, snapshots and the raw event. They only read existing gateway
-data; unseen sites show a short "not seen yet" page.
+from the manifest, snapshots and the raw event. For Hashtree sites, only paths
+that were requested are listed. They only read existing gateway data; unseen
+sites show a short "not seen yet" page.
 
 Visits count `.html` page views only, skipping HEAD and known bot/script user
 agents. Counts are buffered in memory and written to KV every 30 seconds as

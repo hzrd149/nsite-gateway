@@ -19,14 +19,19 @@ import {
   getManifestAddressKey,
   getManifestClient,
   getManifestDescription,
+  getManifestHashtreeRoot,
+  getManifestPathCount,
   getManifestPaths,
   getManifestRelays,
   getManifestServers,
   getManifestSource,
   getManifestTitle,
+  getSiteAddressKind,
   getSnapshotParentAddress,
+  isHashtreeManifest,
   isSiteManifestKind,
-  MANIFEST_SNAPSHOT_KIND,
+  isSnapshotManifest,
+  SNAPSHOT_KINDS,
 } from "../helpers/site-manifest.ts";
 import { getNsiteDeployClientReference } from "../nsite-clients.ts";
 import { getGatewayContext, siteHref } from "../pages/gateway/components.tsx";
@@ -39,7 +44,11 @@ import {
 import { getSiteTotals } from "../services/analytics.ts";
 import { getBadBlobSource } from "../services/cache.ts";
 import { getDirectory } from "../services/directory.ts";
-import { eventStore, getLastRelaySync } from "../services/nostr.ts";
+import {
+  eventStore,
+  getCachedManifest as getStoredManifest,
+  getLastRelaySync,
+} from "../services/nostr.ts";
 import { getServeLog } from "../services/site-telemetry.ts";
 
 /** Max failing paths checked for bad-source marks (bounds KV reads) */
@@ -56,11 +65,15 @@ function getCachedManifest(
 ): NostrEvent | undefined {
   const event = site.type === "snapshot"
     ? eventStore.getEvent(site.id)
-    : eventStore.getReplaceable(site.kind, site.pubkey, site.identifier);
+    : getStoredManifest(site);
   return event && isSiteManifestKind(event.kind) ? event : undefined;
 }
 
 function haveMatchingPaths(a: NostrEvent, b: NostrEvent): boolean {
+  if (isHashtreeManifest(a) || isHashtreeManifest(b)) {
+    const root = getManifestHashtreeRoot(a);
+    return !!root && root.sha256 === getManifestHashtreeRoot(b)?.sha256;
+  }
   const aPaths = getManifestPaths(a);
   const bPaths = getManifestPaths(b);
   if (aPaths.size !== bPaths.size) return false;
@@ -92,7 +105,8 @@ export async function siteStatusRoute(c: Context): Promise<Response> {
     );
   }
 
-  const isSnapshot = manifest.kind === MANIFEST_SNAPSHOT_KIND;
+  const isSnapshot = isSnapshotManifest(manifest);
+  const siteKind = getSiteAddressKind(manifest.kind);
   const parent = isSnapshot ? getSnapshotParentAddress(manifest) : undefined;
   // Analytics and serve logs are keyed by the address the visitor used
   const pubkey = manifest.pubkey;
@@ -112,7 +126,15 @@ export async function siteStatusRoute(c: Context): Promise<Response> {
   const serveLog = await getServeLog(parsed);
   const totals = isSnapshot ? undefined : getSiteTotals(pubkey, identifier);
 
-  const manifestPaths = getManifestPaths(manifest);
+  // The event doesn't list a Hashtree site's files, so show the requested ones
+  const isHashtree = isHashtreeManifest(manifest);
+  const manifestPaths: Map<string, string | undefined> = isHashtree
+    ? new Map(
+      Object.entries(serveLog)
+        .filter(([, record]) => record.r !== "path-not-found")
+        .map(([path]) => [path, undefined]),
+    )
+    : getManifestPaths(manifest);
   const paths: StatusPath[] = [...manifestPaths.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([path, sha256]) => ({
@@ -141,6 +163,7 @@ export async function siteStatusRoute(c: Context): Promise<Response> {
       .filter((p) => p.record && p.record.r === "unavailable")
       .slice(0, MAX_BAD_SOURCE_PATHS)
       .map(async (p) => {
+        if (!p.sha256) return;
         for (const server of candidates) {
           let url: string;
           try {
@@ -168,13 +191,13 @@ export async function siteStatusRoute(c: Context): Promise<Response> {
 
   // Snapshots of this site that are in memory
   const indexed = isSnapshot ? undefined : directory.sites.get(
-    getManifestAddressKey({ kind: manifest.kind, pubkey, identifier }),
+    getManifestAddressKey({ kind: siteKind, pubkey, identifier }),
   );
   const snapshotEvents = isSnapshot ? [] : eventStore
-    .getTimeline({ kinds: [MANIFEST_SNAPSHOT_KIND], authors: [pubkey] })
+    .getTimeline({ kinds: SNAPSHOT_KINDS, authors: [pubkey] })
     .filter((event) => {
       const p = getSnapshotParentAddress(event);
-      return p && p.kind === manifest.kind && p.identifier === identifier;
+      return p && p.kind === siteKind && p.identifier === identifier;
     })
     .sort((a, b) => b.created_at - a.created_at);
 
@@ -228,13 +251,16 @@ export async function siteStatusRoute(c: Context): Promise<Response> {
       daily: indexed?.dailyHits ?? new Array(TRENDING_DAYS).fill(0),
     },
     paths,
+    hashtreeRoot: isHashtree
+      ? getManifestHashtreeRoot(manifest)?.sha256 ?? "invalid"
+      : undefined,
     missing,
     snapshots: snapshotEvents.map((event) => {
       const subdomain = formatSnapshotSubdomain(event.id);
       return {
         id: event.id,
         label: getManifestTitle(event) || shortId(event.id, 12),
-        pathCount: getManifestPaths(event).size,
+        pathCount: getManifestPathCount(event),
         createdAt: event.created_at,
         href: siteHref(gateway, subdomain),
         statusPath: `/status/${neventEncode({ id: event.id })}`,

@@ -10,6 +10,10 @@ import {
   requestLog,
   type RequestLogEnv,
 } from "../../helpers/request-log.ts";
+import {
+  encodeManifest,
+  HashtreeFixture,
+} from "../../helpers/testing/hashtree.ts";
 
 // Configure before importing the services; never open the operator's cache.
 Deno.env.set("CACHE_PATH", ":memory:");
@@ -172,6 +176,177 @@ Deno.test("blob source caches isolate publishers", async (t) => {
         await cached.clearBadBlobSource(alice, hash, aliceURL);
         assertEquals(await isBadBlobSource(alice, hash, aliceURL), false);
         assertEquals(await isBadBlobSource(bob, hash, aliceURL), true);
+      },
+    );
+
+    await t.step(
+      "Hashtree sites are served decrypted from verified ciphertext",
+      async () => {
+        const { eventStore, getUserBlossomServers } = await import(
+          "../nostr.ts"
+        );
+        const { handleSiteRequest } = await import("../../routes/site.tsx");
+        const signer = new PrivateKeySigner();
+        const text = (value: string) => new TextEncoder().encode(value);
+        const page = "<h1>Hashtree</h1>".repeat(100);
+
+        for (const suite of ["plain", "chk", "rnd"] as const) {
+          await resetCache();
+          const tree = new HashtreeFixture();
+          const index = await tree.put(text(page), suite);
+          const chunks = [
+            await tree.put(text("hello "), suite),
+            await tree.put(text("world"), suite),
+          ];
+          const big = await tree.put(
+            encodeManifest({
+              t: 1,
+              l: [{ ...chunks[0], s: 6, t: 0 }, { ...chunks[1], s: 5, t: 0 }],
+            }),
+            suite,
+          );
+          const root = await tree.put(
+            encodeManifest({
+              t: 2,
+              l: [
+                { ...big, n: "big.txt", s: 11, t: 1 },
+                { ...index, n: "index.html", s: page.length, t: 0 },
+                // Claims one byte more than the stored file has
+                { ...index, n: "wrong.html", s: page.length + 1, t: 0 },
+              ],
+            }),
+            suite,
+          );
+          const sign = (tags: string[][]) =>
+            signer.signEvent({
+              kind: 5138,
+              created_at: Math.floor(Date.now() / 1000),
+              content: "",
+              tags: [["server", "https://tree.example"], ...tags],
+            });
+          const manifest = await sign([
+            ["x", root.h],
+            ...(root.k ? [["key", root.k]] : []),
+          ]);
+          eventStore.add(manifest);
+          await getUserBlossomServers(manifest.pubkey, 1);
+
+          const requests: string[] = [];
+          const originalFetch = globalThis.fetch;
+          globalThis.fetch = (input) => {
+            requests.push(String(input));
+            const hash = new URL(String(input)).pathname.slice(1);
+            const blob = tree.blobs.get(hash);
+            return Promise.resolve(
+              blob
+                ? new Response(blob as BodyInit)
+                : new Response(null, { status: 404 }),
+            );
+          };
+          try {
+            const serve = (id: string) => {
+              const app = new Hono<RequestLogEnv>();
+              app.use(requestLog);
+              app.all(
+                "*",
+                (c) => handleSiteRequest(c, { type: "snapshot", id }),
+              );
+              return (path: string, init?: RequestInit) =>
+                app.request(`https://gateway.example${path}`, init);
+            };
+            const get = serve(manifest.id);
+
+            const home = await get("/");
+            assertEquals(home.status, 200, suite);
+            assertEquals(
+              home.headers.get("content-type"),
+              "text/html; charset=UTF-8",
+            );
+            assertEquals(
+              home.headers.get("content-length"),
+              String(page.length),
+            );
+            assertEquals(await home.text(), page);
+
+            const range = await get("/index.html", {
+              headers: { range: "bytes=4-11" },
+            });
+            assertEquals(range.status, 206);
+            assertEquals(await range.text(), "Hashtree");
+            const etag = home.headers.get("etag")!;
+            const conditional = await get("/", {
+              headers: { "if-none-match": etag },
+            });
+            assertEquals(conditional.status, 304);
+
+            const chunked = await get("/big.txt");
+            assertEquals(chunked.headers.get("content-length"), "11");
+            assertEquals(await chunked.text(), "hello world");
+            const across = await get("/big.txt", {
+              headers: { range: "bytes=4-7" },
+            });
+            assertEquals(across.status, 206);
+            assertEquals(await across.text(), "o wo");
+            assertEquals((await get("/missing.html")).status, 404);
+
+            if (root.k) {
+              // Keys stay on the gateway
+              const secrets = [root, index, big, ...chunks].map((o) =>
+                o.k!.slice(2)
+              );
+              assertEquals(
+                requests.some((url) => secrets.some((k) => url.includes(k))),
+                false,
+              );
+              assertEquals((await get("/wrong.html")).status, 404);
+              for (const key of [[], [["key", index.k!]]]) {
+                const locked = await sign([["x", root.h], ...key]);
+                eventStore.add(locked);
+                assertEquals((await serve(locked.id)("/")).status, 404);
+              }
+            }
+          } finally {
+            globalThis.fetch = originalFetch;
+          }
+        }
+      },
+    );
+
+    await t.step(
+      "the newest manifest of either format is used for a site",
+      async () => {
+        const { eventStore, getCachedManifest } = await import("../nostr.ts");
+        const signer = new PrivateKeySigner();
+        const publish = async (kind: number, created_at: number) => {
+          const event = await signer.signEvent({
+            kind,
+            created_at,
+            content: "",
+            tags: kind > 30_000 ? [["d", "blog"]] : [],
+          });
+          eventStore.add(event);
+          return event;
+        };
+        for (
+          const [flat, hashtree, identifier] of [
+            [35128, 35138, "blog"],
+            [15128, 15138, ""],
+          ] as const
+        ) {
+          const current = async () =>
+            getCachedManifest({
+              type: "replaceable",
+              kind: flat,
+              pubkey: await signer.getPublicKey(),
+              identifier,
+            })?.id;
+          const first = await publish(hashtree, 100);
+          assertEquals(await current(), first.id);
+          const second = await publish(flat, 200);
+          assertEquals(await current(), second.id);
+          const third = await publish(hashtree, 300);
+          assertEquals(await current(), third.id);
+        }
       },
     );
 

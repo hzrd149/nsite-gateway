@@ -63,11 +63,12 @@ The misspelled `RLEAY_SYNC_INTERVAL` from earlier releases is still read when
 
 ### Relay hydration
 
-When `NOSTR_RELAYS` is set, startup loads manifests (`15128`, `35128`, `5128`)
-and nsite-scoped deletions concurrently through Applesauce's sync loader. NIP-77
-negentropy retrieves missing events where supported; paginated requests are the
-fallback. Reconciliation includes older backfilled and same-second events rather
-than advancing a shared timestamp cursor.
+When `NOSTR_RELAYS` is set, startup loads manifests (`15128`, `35128`, `5128`
+and their Hashtree counterparts `15138`, `35138`, `5138`) and nsite-scoped
+deletions concurrently through Applesauce's sync loader. NIP-77 negentropy
+retrieves missing events where supported; paginated requests are the fallback.
+Reconciliation includes older backfilled and same-second events rather than
+advancing a shared timestamp cursor.
 
 Periodic sync re-reads history on relays without NIP-77. Use
 `RELAY_SYNC_INTERVAL=live` for a persistent subscription instead. Live delivery
