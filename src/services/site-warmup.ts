@@ -10,10 +10,21 @@ import {
   WarmupRegistry,
 } from "../helpers/site-loading.ts";
 import {
+  getManifestHashtreeRoot,
   getManifestServers,
+  isHashtreeManifest,
   resolveManifestPath,
 } from "../helpers/site-manifest.ts";
-import { streamBlob, verifiedBlobCache } from "./blossom.ts";
+import {
+  collectHashtreeFileChunks,
+  HASHTREE_LINK_FILE,
+  resolveHashtreePath,
+} from "../helpers/hashtree.ts";
+import {
+  readVerifiedBlobBytes,
+  streamBlob,
+  verifiedBlobCache,
+} from "./blossom.ts";
 import {
   getCachedManifest,
   getManifest,
@@ -73,6 +84,10 @@ export function isSiteFileReady(
 ): boolean {
   const manifest = getCachedManifest(site);
   if (!manifest) return false;
+  if (isHashtreeManifest(manifest)) {
+    const root = getManifestHashtreeRoot(manifest);
+    return !root || verifiedBlobCache.has(root.sha256);
+  }
   const match = resolveManifestPath(manifest, pathname);
   return !match || verifiedBlobCache.has(match.sha256);
 }
@@ -104,17 +119,55 @@ export function warmSiteFile(
     const manifest = await getManifest(site, 10_000);
     if (!manifest) return "no-manifest";
 
+    const hashtreeRoot = getManifestHashtreeRoot(manifest);
     const match = resolveManifestPath(manifest, pathname);
-    if (!match || verifiedBlobCache.has(match.sha256)) return "ready";
+    if (!hashtreeRoot && (!match || verifiedBlobCache.has(match.sha256))) {
+      return "ready";
+    }
 
     setStage("servers");
     const userServers = await getUserBlossomServers(manifest.pubkey, 10_000);
+    const servers = getSiteBlobServers(manifest, userServers);
 
     setStage("blob");
     try {
+      let targetHash = match?.sha256;
+      if (hashtreeRoot) {
+        const resolved = await resolveHashtreePath(
+          hashtreeRoot,
+          pathname,
+          (sha256, maxBytes) =>
+            readVerifiedBlobBytes(sha256, servers, {
+              pubkey: manifest.pubkey,
+              blossomProxy: BLOSSOM_PROXY,
+              signal,
+              maxBytes,
+            }),
+        );
+        if (resolved.status === "unavailable") return "unavailable";
+        if (resolved.status !== "found") return "ready";
+        if (resolved.match.linkType === HASHTREE_LINK_FILE) {
+          const plan = await collectHashtreeFileChunks(
+            resolved.match,
+            (sha256, maxBytes) =>
+              readVerifiedBlobBytes(sha256, servers, {
+                pubkey: manifest.pubkey,
+                blossomProxy: BLOSSOM_PROXY,
+                signal,
+                maxBytes,
+              }),
+          );
+          if (plan.status === "unavailable") return "unavailable";
+          if (plan.status !== "ok" || plan.chunks.length === 0) return "ready";
+          targetHash = plan.chunks[0].sha256;
+        } else {
+          targetHash = resolved.match.sha256;
+        }
+      }
+      if (!targetHash || verifiedBlobCache.has(targetHash)) return "ready";
       const response = await streamBlob(
-        match.sha256,
-        getSiteBlobServers(manifest, userServers),
+        targetHash,
+        servers,
         {
           method: "HEAD",
           pubkey: manifest.pubkey,

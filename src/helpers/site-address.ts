@@ -6,7 +6,10 @@ import {
   parseNsiteHostname,
 } from "./nsite-host.ts";
 import type { ResolvedSiteAddress } from "./resolved-site.ts";
-import { ROOT_SITE_MANIFEST_KIND } from "./site-manifest.ts";
+import {
+  getSiteAddressKind,
+  ROOT_SITE_MANIFEST_KIND,
+} from "./site-manifest.ts";
 
 function rootSite(pubkey: string): ResolvedSiteAddress {
   return {
@@ -62,7 +65,7 @@ export function parseSiteAddress(
           type: "replaceable",
           pubkey: result.data.pubkey,
           identifier: result.data.identifier,
-          kind: result.data.kind,
+          kind: getSiteAddressKind(result.data.kind),
         };
       case "nevent":
         return { type: "snapshot", ...result.data };

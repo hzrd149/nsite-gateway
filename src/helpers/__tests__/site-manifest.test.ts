@@ -2,9 +2,16 @@ import { assertEquals } from "jsr:@std/assert";
 import type { NostrEvent } from "applesauce-core/helpers";
 import {
   getManifestAddressKey,
+  getManifestHashtreeRoot,
   getManifestIdentifier,
+  getManifestKindsForAddress,
+  getManifestPathCount,
   getManifestPaths,
+  getNewestManifest,
   getSnapshotParentAddress,
+  HASHTREE_NAMED_SITE_KIND,
+  HASHTREE_ROOT_SITE_KIND,
+  HASHTREE_SNAPSHOT_KIND,
   isSiteManifestKind,
   parseManifestAddress,
   resolveManifestPath,
@@ -171,4 +178,70 @@ Deno.test("invalid path hashes cannot become fetch targets or overwrite valid pa
     ["path", "/nonhex", "g".repeat(64)],
   ]);
   assertEquals(getManifestPaths(event), new Map([["/index.html", hash]]));
+});
+
+Deno.test("getManifestHashtreeRoot requires one root and a valid optional key", () => {
+  const sha256 = "c".repeat(64);
+  const key = `01${"d".repeat(64)}`;
+  const root = (tags: string[][], kind = HASHTREE_NAMED_SITE_KIND) =>
+    getManifestHashtreeRoot(manifest(tags, kind));
+
+  for (
+    const kind of [
+      HASHTREE_ROOT_SITE_KIND,
+      HASHTREE_NAMED_SITE_KIND,
+      HASHTREE_SNAPSHOT_KIND,
+    ]
+  ) {
+    assertEquals(root([["x", sha256]], kind), { sha256 });
+  }
+  assertEquals(root([["x", sha256], ["key", key]]), { sha256, key });
+
+  assertEquals(root([]), undefined);
+  assertEquals(root([["x", sha256], ["x", "a".repeat(64)]]), undefined);
+  assertEquals(root([["x", sha256.toUpperCase()]]), undefined);
+  assertEquals(root([["x", sha256], ["key", key], ["key", key]]), undefined);
+  // Unprefixed, unknown suite and uppercase keys
+  for (const bad of [key.slice(2), `03${key.slice(2)}`, key.toUpperCase()]) {
+    assertEquals(root([["x", sha256], ["key", bad]]), undefined);
+  }
+  // Flat manifests never have a root, whatever their tags say
+  assertEquals(root([["x", sha256, "hashtree"]], 35128), undefined);
+});
+
+Deno.test("Hashtree manifests ignore path tags and list no files", () => {
+  const event = manifest([
+    ["x", "c".repeat(64)],
+    ["path", "/index.html", "a".repeat(64)],
+  ], HASHTREE_NAMED_SITE_KIND);
+  assertEquals(getManifestPaths(event).size, 0);
+  assertEquals(getManifestPathCount(event), undefined);
+  assertEquals(resolveManifestPath(event, "/"), undefined);
+});
+
+Deno.test("both manifest formats share one site address", () => {
+  assertEquals(getManifestKindsForAddress(15138), [15128, 15138]);
+  assertEquals(getManifestKindsForAddress(35128), [35128, 35138]);
+  assertEquals(getManifestKindsForAddress(30023), [30023]);
+  assertEquals(
+    getSnapshotParentAddress(
+      manifest([["a", `35138:${pubkey}:blog`]], HASHTREE_SNAPSHOT_KIND),
+    ),
+    { kind: 35128, pubkey, identifier: "blog" },
+  );
+});
+
+Deno.test("getNewestManifest prefers the latest event, then the lowest id", () => {
+  const at = (created_at: number, id: string) => ({
+    ...manifest(),
+    created_at,
+    id: id.repeat(64),
+  });
+  const [older, newer, tied] = [at(1, "a"), at(2, "c"), at(2, "b")];
+  assertEquals(getNewestManifest([older, newer]), newer);
+  assertEquals(getNewestManifest([newer, older]), newer);
+  assertEquals(getNewestManifest([newer, tied]), tied);
+  assertEquals(getNewestManifest([tied, newer]), tied);
+  assertEquals(getNewestManifest([undefined, older]), older);
+  assertEquals(getNewestManifest([undefined, undefined]), undefined);
 });

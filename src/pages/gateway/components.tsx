@@ -177,7 +177,9 @@ export const SiteTable: FC<{
                   : <span class="muted">—</span>}
               </td>
             )}
-            <td class="num">{site.pathCount}</td>
+            <td class="num">
+              {site.pathCount ?? <span class="muted">—</span>}
+            </td>
             {columns.snapshots && (
               <td class="num">
                 {site.latestSnapshotStatus

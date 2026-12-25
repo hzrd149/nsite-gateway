@@ -109,6 +109,41 @@ Deno.test("buildIndexedSites retains newest manifest regardless of arrival order
   }
 });
 
+Deno.test("buildIndexedSites lists a site once when it has both manifest formats", () => {
+  const pubkey = "1".repeat(64);
+  const flat = createEvent({
+    id: "a".repeat(64),
+    pubkey,
+    kind: 35128,
+    created_at: 100,
+    tags: [["d", "blog"], ["path", "/index.html", "e".repeat(64)]],
+  });
+  const hashtree = createEvent({
+    id: "b".repeat(64),
+    pubkey,
+    kind: 35138,
+    created_at: 200,
+    tags: [["d", "blog"], ["x", "f".repeat(64)]],
+  });
+  const snapshot = createEvent({
+    id: "c".repeat(64),
+    pubkey,
+    kind: 5138,
+    created_at: 200,
+    tags: [["a", `35138:${pubkey}:blog`], ["x", "f".repeat(64)]],
+  });
+  for (
+    const events of [[flat, hashtree, snapshot], [snapshot, hashtree, flat]]
+  ) {
+    const sites = buildIndexedSites(events);
+    assertEquals(sites.length, 1);
+    assertEquals(sites[0].key, `35128:${pubkey}:blog`);
+    assertEquals(sites[0].manifestId, hashtree.id);
+    assertEquals(sites[0].pathCount, undefined);
+    assertEquals(sites[0].snapshots.map((entry) => entry.id), [snapshot.id]);
+  }
+});
+
 Deno.test("buildIndexedSites separates authors, identifiers, and root sites", () => {
   const events = [
     createEvent({

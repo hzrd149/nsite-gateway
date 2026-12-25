@@ -25,7 +25,7 @@ export type DirectorySite = {
   title?: string;
   description?: string;
   client?: NsiteDeployClientReference;
-  pathCount: number;
+  pathCount?: number;
   createdAt: number;
   /** Newest of manifest and latest snapshot */
   updatedAt: number;

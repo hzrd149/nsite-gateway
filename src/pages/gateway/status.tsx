@@ -13,7 +13,8 @@ import { Layout } from "./layout.tsx";
 
 export type StatusPath = {
   path: string;
-  sha256: string;
+  /** Unknown for files listed in a Hashtree directory */
+  sha256?: string;
   record?: ServeRecord;
   badSources: { host: string; reason: string; expiresAt: number }[];
 };
@@ -21,7 +22,7 @@ export type StatusPath = {
 export type StatusSnapshot = {
   id: string;
   label: string;
-  pathCount: number;
+  pathCount?: number;
   createdAt: number;
   href?: string;
   statusPath: string;
@@ -61,6 +62,8 @@ export type SiteStatusData = {
     since?: number;
   };
   paths: StatusPath[];
+  /** Hash of the Hashtree directory that lists the files, when there is one */
+  hashtreeRoot?: string;
   /** Paths requested but missing from the manifest */
   missing: { path: string; record: ServeRecord }[];
   snapshots: StatusSnapshot[];
@@ -213,7 +216,11 @@ export const SiteStatusPage: FC<{ data: SiteStatusData }> = ({ data }) => {
             <Copy>{data.eventId}</Copy>
           </dd>
           <dt>files</dt>
-          <dd>{data.paths.length}</dd>
+          <dd>
+            {data.hashtreeRoot
+              ? "listed in a Hashtree directory"
+              : data.paths.length}
+          </dd>
           {data.client && (
             <>
               <dt>client</dt>
@@ -307,10 +314,22 @@ export const SiteStatusPage: FC<{ data: SiteStatusData }> = ({ data }) => {
       <Section title="FILES">
         <p>
           <span class="ok">{served} served</span> ·{" "}
-          <span class={failing ? "bad" : "muted"}>{failing} failing</span> ·
-          {" "}
-          <span class="muted">{untouched} not requested yet</span>
+          <span class={failing ? "bad" : "muted"}>{failing} failing</span>
+          {!data.hashtreeRoot && (
+            <>
+              {" "}· <span class="muted">{untouched} not requested yet</span>
+            </>
+          )}
         </p>
+        {data.hashtreeRoot && (
+          <p class="muted">
+            Only requested files are shown. All files are listed in Hashtree
+            directory{" "}
+            <Copy class="hash" title={data.hashtreeRoot}>
+              {data.hashtreeRoot}
+            </Copy>
+          </p>
+        )}
         <div class="scroll">
           <table>
             <thead>
@@ -335,7 +354,9 @@ export const SiteStatusPage: FC<{ data: SiteStatusData }> = ({ data }) => {
                       : p.path}
                   </td>
                   <td>
-                    <Copy class="hash" title={p.sha256}>{p.sha256}</Copy>
+                    {p.sha256
+                      ? <Copy class="hash" title={p.sha256}>{p.sha256}</Copy>
+                      : <span class="muted">—</span>}
                   </td>
                   <td>
                     <ResultCell record={p.record} />
@@ -405,7 +426,9 @@ export const SiteStatusPage: FC<{ data: SiteStatusData }> = ({ data }) => {
                 {data.snapshots.map((s) => (
                   <tr key={s.id}>
                     <td>{s.href ? <a href={s.href}>{s.label}</a> : s.label}</td>
-                    <td class="num">{s.pathCount}</td>
+                    <td class="num">
+                      {s.pathCount ?? <span class="muted">—</span>}
+                    </td>
                     <td class="num">{formatDateTime(s.createdAt)}</td>
                     <td>
                       <a href={s.statusPath}>status</a>

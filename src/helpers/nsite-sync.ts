@@ -4,17 +4,9 @@ import {
   type SyncLoaderStatus,
 } from "applesauce-loaders/loaders";
 import { lastValueFrom, Observable } from "rxjs";
-import {
-  MANIFEST_SNAPSHOT_KIND,
-  NAMED_SITE_MANIFEST_KIND,
-  ROOT_SITE_MANIFEST_KIND,
-} from "./site-manifest.ts";
+import { SITE_MANIFEST_KINDS } from "./site-manifest.ts";
 
-export const SITE_MANIFEST_KINDS = [
-  ROOT_SITE_MANIFEST_KIND,
-  NAMED_SITE_MANIFEST_KIND,
-  MANIFEST_SNAPSHOT_KIND,
-];
+export { SITE_MANIFEST_KINDS };
 
 export const NSITE_SYNC_FILTERS = {
   manifests: { kinds: SITE_MANIFEST_KINDS },

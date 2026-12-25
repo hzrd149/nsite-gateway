@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Minor Changes
+
+- Serve sites whose files are listed in a Hashtree directory on Blossom, from
+  manifest kinds `15138` (root), `35138` (named) and `5138` (snapshot). Large
+  directories, chunked files, `HEAD`, `ETag` and byte ranges are supported.
+  Encrypted trees are decrypted with the key in the manifest's `key` tag. When a
+  site has both a flat and a Hashtree manifest, the newest is used.
+
+### Patch Changes
+
+- Find root sites on the publisher's relays. Lookups asked for an empty `d` tag,
+  which root manifests don't have, so only root sites already found by relay
+  sync could be served.
+
 ## 3.10.0
 
 ### Minor Changes

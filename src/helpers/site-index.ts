@@ -4,19 +4,20 @@ import {
   getManifestClient,
   getManifestDescription,
   getManifestIdentifier,
-  getManifestPaths,
+  getManifestPathCount,
   getManifestTitle,
+  getSiteAddressKind,
   getSnapshotParentAddress,
-  MANIFEST_SNAPSHOT_KIND,
-  NAMED_SITE_MANIFEST_KIND,
-  ROOT_SITE_MANIFEST_KIND,
+  isSiteManifestKind,
+  isSnapshotManifest,
+  SITE_MANIFEST_KINDS,
 } from "./site-manifest.ts";
 
 export type SiteSnapshotSummary = {
   id: string;
   pubkey: string;
   createdAt: number;
-  pathCount: number;
+  pathCount?: number;
   title?: string;
   description?: string;
 };
@@ -29,7 +30,8 @@ export type IndexedSite = {
   title?: string;
   description?: string;
   client?: string;
-  pathCount: number;
+  /** Undefined when the files are listed in a Hashtree directory */
+  pathCount?: number;
   manifestId: string;
   createdAt: number;
   snapshots: SiteSnapshotSummary[];
@@ -44,7 +46,7 @@ export function buildIndexedSites(events: NostrEvent[]): IndexedSite[] {
   const snapshotsByParent = new Map<string, SiteSnapshotSummary[]>();
 
   for (const event of events) {
-    if (event.kind === MANIFEST_SNAPSHOT_KIND) {
+    if (isSnapshotManifest(event)) {
       const parent = getSnapshotParentAddress(event);
       if (!parent) continue;
 
@@ -54,7 +56,7 @@ export function buildIndexedSites(events: NostrEvent[]): IndexedSite[] {
         id: event.id,
         pubkey: event.pubkey,
         createdAt: event.created_at,
-        pathCount: getManifestPaths(event).size,
+        pathCount: getManifestPathCount(event),
         title: getManifestTitle(event),
         description: getManifestDescription(event),
       });
@@ -62,23 +64,23 @@ export function buildIndexedSites(events: NostrEvent[]): IndexedSite[] {
       continue;
     }
 
-    if (
-      event.kind !== ROOT_SITE_MANIFEST_KIND &&
-      event.kind !== NAMED_SITE_MANIFEST_KIND
-    ) {
-      continue;
-    }
+    if (!isSiteManifestKind(event.kind)) continue;
 
     const identifier = getManifestIdentifier(event);
     if (identifier === undefined) continue;
 
+    // A site's flat and Hashtree manifests share one entry
     const key = getManifestAddressKey({
-      kind: event.kind,
+      kind: getSiteAddressKind(event.kind),
       pubkey: event.pubkey,
       identifier: identifier ?? "",
     });
     const existing = sites.get(key);
-    if (existing && event.created_at < existing.createdAt) {
+    if (
+      existing && (event.created_at < existing.createdAt ||
+        (event.created_at === existing.createdAt &&
+          event.id >= existing.manifestId))
+    ) {
       continue;
     }
     sites.set(key, {
@@ -89,7 +91,7 @@ export function buildIndexedSites(events: NostrEvent[]): IndexedSite[] {
       title: getManifestTitle(event),
       description: getManifestDescription(event),
       client: getManifestClient(event),
-      pathCount: getManifestPaths(event).size,
+      pathCount: getManifestPathCount(event),
       manifestId: event.id,
       createdAt: event.created_at,
       snapshots: [],
@@ -119,14 +121,14 @@ export function getIndexedSiteByAddress(
   pubkey: string,
   identifier: string,
 ): IndexedSite | undefined {
-  const key = getManifestAddressKey({ kind, pubkey, identifier });
+  const key = getManifestAddressKey({
+    kind: getSiteAddressKind(kind),
+    pubkey,
+    identifier,
+  });
   return buildIndexedSites(events).find((site) => site.key === key);
 }
 
 export function getSiteIndexEvents(events: NostrEvent[]): NostrEvent[] {
-  return events.filter((event) =>
-    event.kind === ROOT_SITE_MANIFEST_KIND ||
-    event.kind === NAMED_SITE_MANIFEST_KIND ||
-    event.kind === MANIFEST_SNAPSHOT_KIND
-  );
+  return events.filter((event) => SITE_MANIFEST_KINDS.includes(event.kind));
 }
