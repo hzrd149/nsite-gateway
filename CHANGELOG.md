@@ -16,6 +16,25 @@
   which root manifests don't have, so only root sites already found by relay
   sync could be served.
 
+## 3.10.0
+
+### Minor Changes
+
+- Run the packaged gateway with `nix run` or deploy it as a NixOS service.
+
+## 3.9.2
+
+### Patch Changes
+
+- Pin the Nix test runner to Deno 2.9.9 to fix CVE-2026-143945.
+
+## 3.9.1
+
+### Patch Changes
+
+- Update the Docker image to Deno 2.9.9 to fix CVE-2026-143945 in V8's
+  `JSON.parse()`.
+
 ## 3.9.0
 
 ### Minor Changes

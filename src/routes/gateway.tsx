@@ -242,6 +242,15 @@ router.use("*", async (c, next) => {
   return await servePublicFile(c, next);
 });
 
+// A packaged gateway may run outside its source tree. Prefer the operator's
+// public/favicon.ico above, then serve the icon shipped with the application.
+router.get("/favicon.ico", async (c) => {
+  const icon = await Deno.readFile(
+    new URL("../../public/favicon.ico", import.meta.url),
+  );
+  return c.body(icon, 200, { "Content-Type": "image/x-icon" });
+});
+
 router.notFound(async () => {
   try {
     const body = await Deno.readTextFile("public/404.html");

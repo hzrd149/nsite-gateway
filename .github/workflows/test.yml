@@ -18,7 +18,7 @@ jobs:
       - name: Set up Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: 2.9.8
+          deno-version: 2.9.9
       - name: Run unit tests
         run: deno task test --frozen
       - name: Type check gateway
