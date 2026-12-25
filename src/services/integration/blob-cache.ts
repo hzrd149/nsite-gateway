@@ -190,20 +190,28 @@ Deno.test("blob source caches isolate publishers", async (t) => {
         const text = (value: string) => new TextEncoder().encode(value);
         const page = "<h1>Hashtree</h1>".repeat(100);
 
-        for (const suite of ["plain", "chk", "rnd"] as const) {
+        for (
+          const { leafSuite, manifestSuite } of [
+            { leafSuite: "plain", manifestSuite: "plain" },
+            { leafSuite: "chk", manifestSuite: "chk" },
+            { leafSuite: "rnd", manifestSuite: "rnd" },
+            { leafSuite: "chk-deflate", manifestSuite: "chk" },
+            { leafSuite: "rnd-deflate", manifestSuite: "rnd" },
+          ] as const
+        ) {
           await resetCache();
           const tree = new HashtreeFixture();
-          const index = await tree.put(text(page), suite);
+          const index = await tree.put(text(page), leafSuite);
           const chunks = [
-            await tree.put(text("hello "), suite),
-            await tree.put(text("world"), suite),
+            await tree.put(text("hello "), leafSuite),
+            await tree.put(text("world"), leafSuite),
           ];
           const big = await tree.put(
             encodeManifest({
               t: 1,
               l: [{ ...chunks[0], s: 6, t: 0 }, { ...chunks[1], s: 5, t: 0 }],
             }),
-            suite,
+            manifestSuite,
           );
           const root = await tree.put(
             encodeManifest({
@@ -215,7 +223,7 @@ Deno.test("blob source caches isolate publishers", async (t) => {
                 { ...index, n: "wrong.html", s: page.length + 1, t: 0 },
               ],
             }),
-            suite,
+            manifestSuite,
           );
           const sign = (tags: string[][]) =>
             signer.signEvent({
@@ -257,7 +265,7 @@ Deno.test("blob source caches isolate publishers", async (t) => {
             const get = serve(manifest.id);
 
             const home = await get("/");
-            assertEquals(home.status, 200, suite);
+            assertEquals(home.status, 200, leafSuite);
             assertEquals(
               home.headers.get("content-type"),
               "text/html; charset=UTF-8",

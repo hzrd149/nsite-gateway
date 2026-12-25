@@ -122,8 +122,25 @@ async function encryptAesGcm(
   );
 }
 
+async function deflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
+  const cs = new CompressionStream("deflate-raw");
+  const writer = cs.writable.getWriter();
+  const writeDone = writer.write(bytes as BufferSource).then(() =>
+    writer.close()
+  );
+  const chunks: Uint8Array[] = [];
+  const reader = cs.readable.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  await writeDone;
+  return concat(chunks);
+}
+
 export type StoredObject = { h: string; k?: string };
-export type Suite = "plain" | "chk" | "rnd";
+export type Suite = "plain" | "chk" | "rnd" | "chk-deflate" | "rnd-deflate";
 
 /** Stores objects by hash the way a Blossom server would */
 export class HashtreeFixture {
@@ -132,8 +149,9 @@ export class HashtreeFixture {
   async put(bytes: Uint8Array, suite: Suite = "plain"): Promise<StoredObject> {
     let stored = bytes;
     let k: string | undefined;
-    if (suite === "chk") {
-      const chkKey = await sha256Hex(bytes);
+    if (suite === "chk" || suite === "chk-deflate") {
+      const payload = suite === "chk-deflate" ? await deflateRaw(bytes) : bytes;
+      const chkKey = await sha256Hex(payload);
       const material = await crypto.subtle.importKey(
         "raw",
         hexToBytes(chkKey) as BufferSource,
@@ -154,14 +172,15 @@ export class HashtreeFixture {
       stored = await encryptAesGcm(
         new Uint8Array(aesKey),
         new Uint8Array(12),
-        bytes,
+        payload,
       );
-      k = `01${chkKey}`;
-    } else if (suite === "rnd") {
+      k = `${suite === "chk-deflate" ? "03" : "01"}${chkKey}`;
+    } else if (suite === "rnd" || suite === "rnd-deflate") {
+      const payload = suite === "rnd-deflate" ? await deflateRaw(bytes) : bytes;
       const rawKey = crypto.getRandomValues(new Uint8Array(32));
       const nonce = crypto.getRandomValues(new Uint8Array(12));
-      stored = concat([nonce, await encryptAesGcm(rawKey, nonce, bytes)]);
-      k = `02${
+      stored = concat([nonce, await encryptAesGcm(rawKey, nonce, payload)]);
+      k = `${suite === "rnd-deflate" ? "04" : "02"}${
         Array.from(rawKey, (b) => b.toString(16).padStart(2, "0")).join("")
       }`;
     }

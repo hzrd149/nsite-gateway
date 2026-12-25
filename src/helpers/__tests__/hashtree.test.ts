@@ -90,9 +90,39 @@ Deno.test("decodeHashtreeManifest reads plain, encrypted and legacy links", () =
 
   const unknownSuite = encodeManifest({
     t: 2,
-    l: [{ h: "11".repeat(32), k: "03".repeat(33), n: "a", s: 1, t: 0 }],
+    l: [{ h: "11".repeat(32), k: "05".repeat(33), n: "a", s: 1, t: 0 }],
   });
   assertThrows(() => decodeHashtreeManifest(unknownSuite), Error, "suite");
+
+  for (const compressedSuite of ["03", "04"]) {
+    const compressedDir = encodeManifest({
+      t: 2,
+      l: [{
+        h: "11".repeat(32),
+        k: `${compressedSuite}${"ab".repeat(32)}`,
+        n: "sub",
+        s: 1,
+        t: 2,
+      }],
+    });
+    assertThrows(() => decodeHashtreeManifest(compressedDir), Error, "leaf");
+
+    const compressedFileManifest = encodeManifest({
+      t: 2,
+      l: [{
+        h: "11".repeat(32),
+        k: `${compressedSuite}${"ab".repeat(32)}`,
+        n: "big.bin",
+        s: 100,
+        t: 1,
+      }],
+    });
+    assertThrows(
+      () => decodeHashtreeManifest(compressedFileManifest),
+      Error,
+      "leaf",
+    );
+  }
 });
 
 Deno.test("decryptHashtreeBlob matches published hashtree-spec vectors", async () => {
@@ -106,6 +136,61 @@ Deno.test("decryptHashtreeBlob matches published hashtree-spec vectors", async (
     "000102030405060708090a0b216d8e96be582844fc3a4e2a23eecfbe1a29cd5b6b",
   );
   assertEquals(await decryptHashtreeBlob(rnd, "02".repeat(33)), hello);
+
+  // Published chk-deflate-hello-repeat and rnd-deflate-hello-repeat vectors
+  const helloRepeat = new TextEncoder().encode(
+    "hello hello hello hello hello hello hello hello",
+  );
+  const chkDeflate = hexToBytes(
+    "979b95402c9eb35316c7a5173276f6d55b2f4b37d8ba7b9857b583",
+  );
+  const chkDeflateKey =
+    "033b5a6262aa129244644e8ce77744dd42d99838642cb52d5e2c3efe0761db9ab7";
+  assertEquals(
+    await decryptHashtreeBlob(chkDeflate, chkDeflateKey, {
+      expectedSize: helloRepeat.length,
+    }),
+    helloRepeat,
+  );
+
+  const rndDeflate = hexToBytes(
+    "000102030405060708090a0bf0ccdeb85d379ab8c1a33824d3ba52af95a8aeec6a0ef8a5d1727a",
+  );
+  const rndDeflateKey = `04${"04".repeat(32)}`;
+  assertEquals(
+    await decryptHashtreeBlob(rndDeflate, rndDeflateKey, {
+      expectedSize: helloRepeat.length,
+    }),
+    helloRepeat,
+  );
+
+  // Size limit and exact expectedSize enforcement for compressed leaves
+  await assertRejects(() =>
+    decryptHashtreeBlob(chkDeflate, chkDeflateKey, {
+      expectedSize: helloRepeat.length - 1,
+    })
+  );
+  await assertRejects(() =>
+    decryptHashtreeBlob(chkDeflate, chkDeflateKey, {
+      expectedSize: helloRepeat.length + 1,
+    })
+  );
+  await assertRejects(() =>
+    decryptHashtreeBlob(chkDeflate, chkDeflateKey, { maxSize: 16 })
+  );
+
+  // Compressed leaf round-trip via HashtreeFixture
+  const fixture = new HashtreeFixture();
+  const body = new TextEncoder().encode("repeat-me ".repeat(500));
+  for (const suite of ["chk-deflate", "rnd-deflate"] as const) {
+    const stored = await fixture.put(body, suite);
+    assertEquals(
+      await decryptHashtreeBlob(fixture.blobs.get(stored.h)!, stored.k!, {
+        expectedSize: body.length,
+      }),
+      body,
+    );
+  }
 
   await assertRejects(() => decryptHashtreeBlob(chk, `01${"00".repeat(32)}`));
   await assertRejects(() => decryptHashtreeBlob(rnd, `02${"00".repeat(32)}`));

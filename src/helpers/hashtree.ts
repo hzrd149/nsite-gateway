@@ -96,9 +96,56 @@ function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** True for a `chk-v1` or `rnd-v1` key encoded as lowercase hex */
+/** True for a `chk-v1`, `rnd-v1`, `chk-deflate-v1`, or `rnd-deflate-v1` key encoded as lowercase hex */
 export function isHashtreeKey(value: unknown): value is string {
+  return typeof value === "string" && /^0[1-4][0-9a-f]{64}$/.test(value);
+}
+
+/** True for a key that may encrypt a manifest node (`chk-v1` or `rnd-v1`) */
+export function isManifestHashtreeKey(value: unknown): value is string {
   return typeof value === "string" && /^0[12][0-9a-f]{64}$/.test(value);
+}
+
+/** True for a compressed leaf key (`chk-deflate-v1` or `rnd-deflate-v1`) */
+export function isCompressedHashtreeKey(value: unknown): value is string {
+  return typeof value === "string" && /^0[34][0-9a-f]{64}$/.test(value);
+}
+
+async function inflateRawBounded(
+  compressed: Uint8Array<ArrayBuffer>,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  const writeDone = writer.write(compressed)
+    .then(() => writer.close())
+    .catch((error) => error);
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Decompressed object exceeds size limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const writeError = await writeDone;
+  if (writeError instanceof Error) throw writeError;
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
 }
 
 async function decryptAesGcm(
@@ -121,48 +168,87 @@ async function decryptAesGcm(
 /**
  * Decrypts a stored object whose SHA-256 was already verified, per
  * https://github.com/mmalmi/hashtree-spec/blob/main/specs/chk-encryption.md.
- * Throws when the key does not match the object.
+ * Throws when the key does not match the object or decompression exceeds bounds.
  */
 export async function decryptHashtreeBlob(
   stored: Uint8Array,
   key: string,
+  options: { maxSize?: number; expectedSize?: number } = {},
 ): Promise<Uint8Array<ArrayBuffer>> {
   if (!isHashtreeKey(key)) throw new Error("Invalid Hashtree key");
   const bytes = stored as Uint8Array<ArrayBuffer>;
+  const suite = key.slice(0, 2);
   const rawKey = hexToBytes(key.slice(2));
+  const isRandom = suite === "02" || suite === "04";
+  const isCompressed = suite === "03" || suite === "04";
 
-  if (key.startsWith("02")) {
+  let inner: Uint8Array<ArrayBuffer>;
+  if (isRandom) {
     if (bytes.length < MAX_ENCRYPTION_OVERHEAD) {
       throw new Error("Encrypted object is too short");
     }
-    return await decryptAesGcm(
+    inner = await decryptAesGcm(
       rawKey,
       bytes.subarray(0, GCM_NONCE_BYTES),
       bytes.subarray(GCM_NONCE_BYTES),
     );
+  } else {
+    const material = await crypto.subtle.importKey(
+      "raw",
+      rawKey,
+      "HKDF",
+      false,
+      [
+        "deriveBits",
+      ],
+    );
+    const aesKey = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: utf8Encoder.encode("hashtree-chk"),
+        info: utf8Encoder.encode("encryption-key"),
+      },
+      material,
+      256,
+    );
+    inner = await decryptAesGcm(
+      new Uint8Array(aesKey),
+      new Uint8Array(GCM_NONCE_BYTES),
+      bytes,
+    );
+    const digest = await crypto.subtle.digest("SHA-256", inner);
+    if (bytesToHex(new Uint8Array(digest)) !== key.slice(2)) {
+      throw new Error("Decrypted object does not match its key");
+    }
   }
 
-  const material = await crypto.subtle.importKey("raw", rawKey, "HKDF", false, [
-    "deriveBits",
-  ]);
-  const aesKey = await crypto.subtle.deriveBits(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: utf8Encoder.encode("hashtree-chk"),
-      info: utf8Encoder.encode("encryption-key"),
-    },
-    material,
-    256,
+  if (!isCompressed) {
+    if (
+      options.expectedSize !== undefined &&
+      inner.length !== options.expectedSize
+    ) {
+      throw new Error("Decrypted object size mismatch");
+    }
+    return inner;
+  }
+
+  const cap = Math.min(
+    options.maxSize ?? MAX_HASHTREE_ENCRYPTED_BYTES,
+    MAX_HASHTREE_ENCRYPTED_BYTES,
   );
-  const plaintext = await decryptAesGcm(
-    new Uint8Array(aesKey),
-    new Uint8Array(GCM_NONCE_BYTES),
-    bytes,
-  );
-  const digest = await crypto.subtle.digest("SHA-256", plaintext);
-  if (bytesToHex(new Uint8Array(digest)) !== key.slice(2)) {
-    throw new Error("Decrypted object does not match its key");
+  if (options.expectedSize !== undefined && options.expectedSize > cap) {
+    throw new Error("Declared decompressed object exceeds size limit");
+  }
+  const limit = options.expectedSize !== undefined
+    ? Math.min(options.expectedSize, cap)
+    : cap;
+  const plaintext = await inflateRawBounded(inner, limit);
+  if (
+    options.expectedSize !== undefined &&
+    plaintext.length !== options.expectedSize
+  ) {
+    throw new Error("Decompressed object size mismatch");
   }
   return plaintext;
 }
@@ -481,7 +567,14 @@ export function decodeHashtreeManifest(bytes: Uint8Array): HashtreeManifest {
       t: rawType,
     };
 
-    if (entry.has("k")) link.k = decodeLinkKey(entry.get("k"));
+    if (entry.has("k")) {
+      link.k = decodeLinkKey(entry.get("k"));
+      if (isCompressedHashtreeKey(link.k) && link.t !== HASHTREE_LINK_BLOB) {
+        throw new Error(
+          "Compressed encryption suites may only be used on leaf blobs",
+        );
+      }
+    }
 
     if (entry.has("m")) {
       const rawMeta = entry.get("m");
@@ -551,6 +644,11 @@ async function loadManifest(
   fetchVerifiedBlobBytes: FetchVerifiedBlobBytes,
   maxBytes: number,
 ): Promise<HashtreeManifest> {
+  if (ref.key && !isManifestHashtreeKey(ref.key)) {
+    throw new TraversalInvalidError(
+      "Manifest nodes must not use compressed encryption",
+    );
+  }
   const stored = await fetchVerifiedBlobBytes(
     ref.sha256,
     maxBytes + (ref.key ? MAX_ENCRYPTION_OVERHEAD : 0),

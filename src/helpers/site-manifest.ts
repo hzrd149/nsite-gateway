@@ -1,7 +1,7 @@
 import { extname, join } from "@std/path/posix";
 import { getRelaysFromList } from "applesauce-common/helpers";
 import { getBlossomServers, isBlobHash } from "./blossom.ts";
-import { type HashtreeRef, isHashtreeKey } from "./hashtree.ts";
+import { type HashtreeRef, isManifestHashtreeKey } from "./hashtree.ts";
 import {
   getOrComputeCachedValue,
   getReplaceableIdentifier,
@@ -193,7 +193,7 @@ export function getManifestHashtreeRoot(
   const keys = manifest.tags.filter((t) => t[0] === "key");
   if (roots.length !== 1 || !isBlobHash(roots[0][1])) return undefined;
   if (keys.length === 0) return { sha256: roots[0][1] };
-  if (keys.length !== 1 || !isHashtreeKey(keys[0][1])) return undefined;
+  if (keys.length !== 1 || !isManifestHashtreeKey(keys[0][1])) return undefined;
   return { sha256: roots[0][1], key: keys[0][1] };
 }
 

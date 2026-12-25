@@ -379,7 +379,10 @@ export async function streamChunkedFile(
     if (!stored) return undefined;
     let plaintext: Uint8Array<ArrayBuffer>;
     try {
-      plaintext = await decryptHashtreeBlob(stored, key);
+      plaintext = await decryptHashtreeBlob(stored, key, {
+        expectedSize: slice.chunkSize,
+        maxSize: MAX_HASHTREE_ENCRYPTED_BYTES,
+      });
     } catch (error) {
       throw new InvalidHashtreeObjectError(
         `Could not decrypt ${slice.sha256}`,
